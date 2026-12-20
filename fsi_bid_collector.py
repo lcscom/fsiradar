@@ -938,10 +938,15 @@ def run_selenium_queue(jobs: List[Source], days: int, workers: int, results: dic
 # ==========================================
 # 1-3. 나라장터(조달청 입찰공고정보서비스) API — 공공기관 계열(IBK·KDB 등)
 # ==========================================
-# 공공데이터포털 '조달청_나라장터 입찰공고정보서비스'(15129394). 요청 조회기간은 최대 7일 → 7일 단위로 나눠 호출
+# 조달청 OpenAPI 참고자료 '나라장터 입찰공고정보서비스' v1.3(2026.11.10) 기준
+#  - End Point: https://apis.data.go.kr/1230000/ad/BidPublicInfoService02 (JSON+XML)
+#  - 오퍼레이션: 나라장터검색조건에 의한 입찰공고 용역/물품/공사/외자/기타 조회 (…PPSSrch02)
+#  - inqryDiv=1(공고게시일시), inqryBgnDt/inqryEndDt "YYYYMMDDHHMM", 조회기간 최대 7일 → 7일 단위로 나눠 호출
+#  - 응답: bidNtceNo, bidNtceOrd, bidNtceNm, bidNtceDt("YYYY-MM-DD HH:MM:SS"), ntceInsttNm, dminsttNm, bidNtceDtlUrl
 G2B_BASE = "https://apis.data.go.kr/1230000/ad/BidPublicInfoService02"
-G2B_OPS = [("용역", "getBidPblancListInfoServcPPSSrch"), ("물품", "getBidPblancListInfoThngPPSSrch"),
-           ("공사", "getBidPblancListInfoCnstwkPPSSrch"), ("외자", "getBidPblancListInfoFrgcptPPSSrch")]
+G2B_OPS = [("용역", "getBidPblancListInfoServcPPSSrch02"), ("물품", "getBidPblancListInfoThngPPSSrch02"),
+           ("공사", "getBidPblancListInfoCnstwkPPSSrch02"), ("외자", "getBidPblancListInfoFrgcptPPSSrch02"),
+           ("기타", "getBidPblancListInfoEtcPPSSrch02")]
 # (리포트 기관명, 그룹, 검색 파라미터) — dminsttNm: 수요기관명, ntceInsttNm: 공고기관명
 G2B_ORGS = [
     ("IBK기업은행(나라장터)", G_IBK, {"dminsttNm": "중소기업은행"}),
