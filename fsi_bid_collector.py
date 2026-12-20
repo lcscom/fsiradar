@@ -604,6 +604,15 @@ def _http_get(session: requests.Session, url: str, insecure: bool) -> str:
             if not r.encoding or r.encoding.lower() in ("iso-8859-1", "ascii"):
                 r.encoding = r.apparent_encoding or "utf-8"
             return r.text
+        except requests.exceptions.SSLError as e:
+            last = e
+            if not insecure:
+                insecure = True                     # 인증서 체인 오류 → 검증 없이 재시도(공개 목록 조회 한정)
+                try:
+                    requests.packages.urllib3.disable_warnings()
+                except Exception:
+                    pass
+                continue
         except Exception as e:
             last = e
             time.sleep(1.5 * (attempt + 1))
@@ -910,7 +919,7 @@ def run_selenium_queue(jobs: List[Source], days: int, workers: int, results: dic
                     status[s.name] = f"실패: {note}"
                 else:
                     status[s.name] = f"{note}: 목록 행을 찾지 못함"
-                logging.info(f"[{s.name}] 완료 ({len(items)}건) - {note}")
+                logging.info(f"[{s.name}] 완료 (읽은 행 {raw} → 공고 {len(items)}건) - {note}")
         except Exception as e:
             logging.error(f"Selenium 드라이버 기동 실패(→ requests로 대체 수집): {str(e)[:300]}")
         finally:
@@ -982,14 +991,15 @@ def collect_g2b(name: str, query: dict, days: int, service_key: str, base: str) 
                 try:
                     r = session.get(f"{base.rstrip('/')}/{op}", params=params, timeout=20)
                     calls += 1
-                    r.raise_for_status()
+                    if r.status_code >= 400:
+                        raise RuntimeError(f"HTTP {r.status_code} {op}: {r.text[:200].strip()}")
                     payload = r.json()
                     header = (payload.get("response") or payload).get("header") or {}
                     if str(header.get("resultCode", "00")) not in ("00", "0"):
                         raise RuntimeError(f"{header.get('resultCode')} {header.get('resultMsg')}")
                     items, total = _g2b_items(payload)
                 except Exception as e:
-                    errors.append(f"{kind}:{type(e).__name__}:{str(e)[:80]}")
+                    errors.append(f"{kind}:{str(e)[:300]}")
                     break
                 for it in items:
                     no = str(it.get("bidNtceNo") or "")
