@@ -61,6 +61,9 @@ def retry(retries=3, delay=2):
         return wrapper
     return decorator
 
+def _cutoff(days: int) -> datetime:
+    return (datetime.now() - timedelta(days=days)).replace(hour=0, minute=0, second=0, microsecond=0)
+
 def check_is_new(dt_obj: datetime) -> bool:
     if not dt_obj:
         return False
@@ -76,7 +79,7 @@ def check_is_new(dt_obj: datetime) -> bool:
 @retry(retries=3, delay=3)
 def scrape_kb(days: int) -> List[UnifiedNotice]:
     logging.info("[KB국민은행] 수집 시작")
-    cutoff_date = datetime.now() - timedelta(days=days)
+    cutoff_date = _cutoff(days)
     session = requests.Session()
     list_url = "https://omoney.kbstar.com/quics?page=C018592"
     headers = {"User-Agent": "Mozilla/5.0"}
@@ -131,7 +134,7 @@ def scrape_kb(days: int) -> List[UnifiedNotice]:
 @retry(retries=3, delay=3)
 def scrape_hana(days: int) -> List[UnifiedNotice]:
     logging.info("[하나금융TI] 수집 시작")
-    cutoff_date = datetime.now() - timedelta(days=days)
+    cutoff_date = _cutoff(days)
     LOGIN_URL = "https://tipartner.hanati.co.kr/spLogin.do"
     LIST_API = "https://tipartner.hanati.co.kr/sp/mn/bidding/bidNoticeLink.do"
     
@@ -177,7 +180,7 @@ def scrape_ibk(days: int) -> List[UnifiedNotice]:
         logging.warning("[IBK기업은행] Selenium 미설치로 수집 생략")
         return []
         
-    cutoff_date = datetime.now() - timedelta(days=days)
+    cutoff_date = _cutoff(days)
     options = Options()
     options.add_argument("--headless=new")
     options.add_argument("--no-sandbox")
@@ -239,7 +242,7 @@ def scrape_ibk(days: int) -> List[UnifiedNotice]:
 @retry(retries=3, delay=3)
 def scrape_nh(days: int) -> List[UnifiedNotice]:
     logging.info("[농협] 수집 시작")
-    cutoff_date = datetime.now() - timedelta(days=days)
+    cutoff_date = _cutoff(days)
     session = requests.Session()
     session.headers.update({
         "User-Agent": "Mozilla/5.0",
@@ -299,7 +302,7 @@ def scrape_nh(days: int) -> List[UnifiedNotice]:
 @retry(retries=3, delay=3)
 def scrape_woori(days: int) -> List[UnifiedNotice]:
     logging.info("[우리에프아이에스] 수집 시작")
-    cutoff_date = datetime.now() - timedelta(days=days)
+    cutoff_date = _cutoff(days)
     url = "https://www.woorifis.com/kor/company/announceList"
     
     results = []
@@ -336,7 +339,7 @@ def scrape_shinhan(days: int) -> List[UnifiedNotice]:
         logging.warning("[신한금융그룹] Selenium 미설치로 수집 생략")
         return []
         
-    cutoff_date = datetime.now() - timedelta(days=days)
+    cutoff_date = _cutoff(days)
     base_domain = "https://shinhangroup.com"
     list_url = f"{base_domain}/kr/pr/notice"
     
@@ -417,7 +420,7 @@ BID_RE = re.compile(
     r"입찰|제안\s*요청|제안\s*공고|제안서|RFP|RFI|정보\s*요청서|사전\s*규격|재공고|"
     r"(사업자|업체|대행사|운영사|공급사|수행사|협력사|파트너)\s*(선정|모집)|견적|단가\s*계약|"
     r"구매\s*공고|사업\s*공고|용역\s*공고|도입\s*공고", re.I)
-BID_EXCLUDE_RE = re.compile(r"채용|주주총회|합병|공매|경매|신주|배당|약관")
+BID_EXCLUDE_RE = re.compile(r"채용|공매|경매|약관|평가\s*결과|결과\s*(공개|안내|발표)|낙찰자|개찰\s*결과")
 
 DATE4_RE = re.compile(r"(20\d{2})\s*[-./년]\s*(\d{1,2})\s*[-./월]\s*(\d{1,2})")
 DATE2_RE = re.compile(r"(?<![\d./-])(\d{2})[./-](\d{2})[./-](\d{2})(?![\d./-])")
@@ -445,15 +448,12 @@ SOURCES: List[Source] = [
     Source(G_KB, "KB금융지주", "https://www.kbfg.com/kor/pr/notice/list.htm", mode="selenium"),
     Source(G_KB, "KB국민은행 e구매(공개입찰)", "https://okbfex.kbstar.com/quics?page=C055227", bid_only=True),
     Source(G_KB, "KB국민카드", "https://card.kbcard.com/SVC/DVIEW/HSEMCXCRSCTC0001"),
-    Source(G_KB, "KB국민카드 e-구매", "https://egume.kbcard.com/spLogin.do", bid_only=True),
     Source(G_KB, "KB증권", "https://www.kbsec.com/go.able?linkcd=m50020022", bid_only=True),
     Source(G_KB, "KB손해보험 구매포탈", "https://sp.kbinsure.co.kr/index.jsp", bid_only=True),
     Source(G_KB, "KB손해사정", "https://kbsonsa.com/nt400200/"),
     Source(G_KB, "KB자산운용", "https://kbam.co.kr/support/notice"),
     # ---- 신한금융그룹 ----
     Source(G_SH, "신한DS", "https://www.shinhands.co.kr/insight/business-notice", mode="selenium", bid_only=True),
-    Source(G_SH, "신한은행 전자구매", "https://ebiz.shinhan.com/", bid_only=True),
-    Source(G_SH, "신한카드 전자구매", "https://newepro.shinhancard.com/", bid_only=True),
     Source(G_SH, "신한투자증권 전자구매", "https://ebid.shinhansec.com/spLogin.do", bid_only=True),
     Source(G_SH, "신한펀드파트너스", "https://www.shinhanfundpartners.com/tender/", bid_only=True),
     # ---- 하나금융그룹 ----
@@ -466,7 +466,6 @@ SOURCES: List[Source] = [
     # ---- 우리금융그룹 ----
     Source(G_WR, "우리금융지주", "https://www.woorifg.com/kor/pr/announcement/list.do"),
     Source(G_WR, "우리은행", "https://spot.wooribank.com/pot/Dream?withyou=BPPBC0038"),
-    Source(G_WR, "우리은행 IT전자입찰", "https://epro.wooribank.com/index_ict.jsp", mode="selenium", bid_only=True),
     Source(G_WR, "우리카드", "https://m.wooricard.com/dcmw/yh1/cct/cct02/anc/M1CCT202S04.do", mode="selenium"),
     Source(G_WR, "우리금융캐피탈", "https://www.woorifcapital.com/intro/tndr/list.do", mode="selenium", bid_only=True),
     Source(G_WR, "우리투자증권", "https://www.wooriib.com/ir/ir/announceList.do", mode="selenium"),
@@ -511,20 +510,56 @@ GROUP_COLORS = {G_KB: "#ffbc00", G_SH: "#0046ff", G_HN: "#008485", G_WR: "#0072b
                 G_IBK: "#0056a6", G_JB: "#14397f", G_BNK: "#d0211c", G_IM: "#00c4a8", G_KDB: "#1b4fa0"}
 
 
-def _parse_date(text: str) -> Tuple[Optional[datetime], str]:
-    """행 텍스트에서 등록일 추정: 4자리 연도 날짜 중 가장 이른 값(접수기간 '시작~종료' 대응), 없으면 YY.MM.DD"""
-    cands = []
+def _dates_in(text: str) -> List[datetime]:
+    out = []
     for y, m, d in DATE4_RE.findall(text):
-        try: cands.append(datetime(int(y), int(m), int(d)))
+        try: out.append(datetime(int(y), int(m), int(d)))
         except ValueError: pass
-    if not cands:
+    if not out:
         for y, m, d in DATE2_RE.findall(text):
-            try: cands.append(datetime(2000 + int(y), int(m), int(d)))
+            try: out.append(datetime(2000 + int(y), int(m), int(d)))
             except ValueError: pass
+    return out
+
+
+def _parse_date(text: str) -> Tuple[Optional[datetime], str]:
+    cands = _dates_in(text)
     if not cands:
         return None, ""
     dt = min(cands)
     return dt, dt.strftime("%Y.%m.%d")
+
+
+DATE_HINT_RE = re.compile(r"date|day|reg|ymd|time|write|등록|작성|게시", re.I)
+
+
+def _row_date(row) -> Tuple[Optional[datetime], str]:
+    """행의 등록일 추정.
+    1) class/라벨이 날짜를 가리키는 칸 → 2) 날짜만 들어 있는 짧은 칸 → 3) 행 전체 순으로 찾고,
+    본문 미리보기 속 날짜나 미래 날짜(접수 마감일 등)는 등록일로 쓰지 않는다. 기간 표기는 시작일을 쓴다."""
+    limit = datetime.now() + timedelta(days=1)
+    hinted, short, anyd = [], [], []
+    for node in row.find_all(string=True):
+        txt = str(node).strip()
+        if not txt:
+            continue
+        ds = [d for d in _dates_in(txt) if d <= limit]
+        if not ds:
+            continue
+        anyd += ds
+        par = node.parent
+        attrs = " ".join([" ".join(par.get("class") or []), par.get("id") or ""]) if par is not None else ""
+        prev = par.find_previous_sibling() if par is not None else None
+        label = prev.get_text(" ", strip=True)[:12] if prev is not None else ""
+        if DATE_HINT_RE.search(attrs) or DATE_HINT_RE.search(txt[:8]) or re.search(r"등록|작성|게시|공고일", label):
+            hinted += ds
+        elif len(txt) <= 30:
+            short += ds
+    for group in (hinted, short, anyd):
+        if group:
+            dt = min(group)
+            return dt, dt.strftime("%Y.%m.%d")
+    return None, ""
 
 
 def _clean_title(text: str) -> str:
@@ -583,7 +618,7 @@ def parse_generic(html_text: str, base_url: str) -> List[Tuple[Optional[datetime
         text = row.get_text(" ", strip=True)
         if len(text) > 1500:      # 목록 행이 아니라 본문/컨테이너
             continue
-        dt, date_str = _parse_date(text)
+        dt, date_str = _row_date(row)
         title, url = _row_title_url(row, base_url)
         if dt is None or len(title) < 5 or dt > datetime.now() + timedelta(days=370):
             continue
@@ -619,11 +654,42 @@ def _http_get(session: requests.Session, url: str, insecure: bool) -> str:
     raise last
 
 
+def _title_key(title: str) -> str:
+    # 앞머리 말머리만 제거: [입찰] [긴급] (재공고) (종료) 등. 사업명이 담긴 괄호는 남긴다
+    t = re.sub(r"^(\s*(\[[^\]]{0,12}\]|\((재공고|종료|긴급|마감|정정|취소)\))\s*)+", "", title)
+    return re.sub(r"[\s\W_]+", "", t)
+
+
+def _dedupe_rows(rows):
+    kept = []          # [key, dt, date_str, title, url]
+    for dt, date_str, title, url in rows:
+        key = _title_key(title)
+        hit = None
+        for k in kept:
+            a, b = (key, k[0]) if len(key) <= len(k[0]) else (k[0], key)
+            if (len(a) >= 6 and a == b) or (len(a) >= 10 and a in b):
+                hit = k; break
+        if hit is None:
+            kept.append([key, dt, date_str, title, url])
+        else:
+            if dt < hit[1]:
+                hit[1], hit[2] = dt, date_str
+            if 10 <= len(key) < len(hit[0]):      # 기존 쪽에 첨부파일명 등이 더 붙어 있으면 깔끔한 쪽으로 교체
+                hit[3] = title; hit[0] = key
+            if hit[4] == "" or (url and "artclView" in url):
+                hit[4] = url
+    return [(k[1], k[2], k[3], k[4]) for k in kept]
+
+
+TAIL_NOISE_RE = re.compile(r"(\s+연락처\s*[\d\-]+)?(\s+조회수?\s*[\d,]+)?(\s+신규)?\s*$")
+
+
 def _to_notices(src: Source, rows, cutoff: datetime) -> List[UnifiedNotice]:
     out = []
-    for dt, date_str, title, url in rows:
+    for dt, date_str, title, url in _dedupe_rows(rows):
         if dt < cutoff:
             continue
+        title = TAIL_NOISE_RE.sub("", title).strip()
         if not src.bid_only and (not BID_RE.search(title) or BID_EXCLUDE_RE.search(title)):
             continue
         out.append(UnifiedNotice(bank=src.name, date_str=date_str, title=title, url=url, is_new=check_is_new(dt)))
@@ -667,7 +733,6 @@ def _new_driver():
     options.add_argument("--lang=ko-KR")
     options.add_argument("--disable-blink-features=AutomationControlled")
     options.add_argument("--ignore-certificate-errors")
-    options.add_argument(f"user-agent={UA}")
     options.add_experimental_option("excludeSwitches", ["enable-automation"])
     options.page_load_strategy = "eager"
     if os.environ.get("CHROME_BINARY"):           # Chrome 실행 파일 직접 지정 (선택)
@@ -691,6 +756,12 @@ def _new_driver():
     else:
         driver = webdriver.Chrome(options=options)             # 4) Selenium Manager
     driver.set_page_load_timeout(45)
+    try:
+        real_ua = driver.execute_script("return navigator.userAgent") or UA
+        driver.execute_cdp_cmd("Network.setUserAgentOverride",
+                               {"userAgent": real_ua.replace("HeadlessChrome", "Chrome"), "acceptLanguage": "ko-KR,ko;q=0.9"})
+    except Exception:
+        pass
     try:
         driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source":
             "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"
@@ -1250,6 +1321,8 @@ def main():
             if kind == "legacy":
                 try:
                     all_data[ref] = future.result() or []
+                    for it in all_data[ref]:
+                        it.title = TAIL_NOISE_RE.sub("", it.title).strip()
                     status[ref] = f"전용 수집기: 공고 {len(all_data[ref])}"
                 except Exception as e:
                     logging.error(f"[{ref}] 치명적 오류 발생: {e}")
