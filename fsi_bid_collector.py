@@ -530,7 +530,7 @@ def _parse_date(text: str) -> Tuple[Optional[datetime], str]:
     return dt, dt.strftime("%Y.%m.%d")
 
 
-DATE_HINT_RE = re.compile(r"date|day|reg|ymd|time|write|등록|작성|게시", re.I)
+DATE_HINT_RE = re.compile(r"date|ymd|regdt|reg_dt|등록|작성|게시", re.I)
 
 
 def _row_date(row) -> Tuple[Optional[datetime], str]:
@@ -539,9 +539,10 @@ def _row_date(row) -> Tuple[Optional[datetime], str]:
     본문 미리보기 속 날짜나 미래 날짜(접수 마감일 등)는 등록일로 쓰지 않는다. 기간 표기는 시작일을 쓴다."""
     limit = datetime.now() + timedelta(days=1)
     hinted, short, anyd = [], [], []
+    has4 = bool(DATE4_RE.search(row.get_text(" ", strip=True)))
     for node in row.find_all(string=True):
         txt = str(node).strip()
-        if not txt:
+        if not txt or (has4 and not DATE4_RE.search(txt)):
             continue
         ds = [d for d in _dates_in(txt) if d <= limit]
         if not ds:
@@ -570,27 +571,40 @@ def _clean_title(text: str) -> str:
     return re.sub(r"^\d{1,6}[.\s]+(?=\S)", "", text).strip()[:200]
 
 
-def _row_title_url(row, base_url: str) -> Tuple[str, str]:
-    best_t, best_h = "", ""
+GENERIC_LINK_RE = re.compile(r"^(자세히\s*보기|상세\s*보기|더\s*보기|바로\s*가기|내용\s*보기|보기|다운로드|첨부.*|view|more|download)$", re.I)
+
+
+def _row_title_url(row, base_url: str, prefer_re=None) -> Tuple[str, str]:
+    best_t, best_h, cands = "", "", []
     for a in row.find_all("a"):
         sub = a.find(class_=re.compile(r"tit|subject|sbj", re.I))
         t = _clean_title((sub or a).get_text(" ", strip=True))
-        if len(t) > len(best_t):
-            best_t, best_h = t, (a.get("href") or "").strip()
-    if len(best_t) < 6:   # 링크가 없거나(#none/JS) 제목이 링크 밖에 있는 구조
-        for el in row.find_all(["td", "th", "dd", "dt", "strong", "p", "span", "div"]):
-            if el.find(["td", "div", "p", "dd"]):
-                continue
-            t = _clean_title(el.get_text(" ", strip=True))
+        href = (a.get("href") or "").strip()
+        if t and not GENERIC_LINK_RE.match(t):
+            cands.append(t)
             if len(t) > len(best_t):
+                best_t, best_h = t, href
+        elif href and not best_h:
+            best_h = href
+    for el in row.find_all(["td", "th", "dd", "dt", "strong", "b", "em", "p", "span", "div", "h3", "h4", "h5"]):
+        if el.find(["td", "div", "p", "dd"]):
+            continue
+        t = _clean_title(el.get_text(" ", strip=True))
+        if len(t) >= 6 and not GENERIC_LINK_RE.match(t):
+            cands.append(t)
+            if len(best_t) < 6 and len(t) > len(best_t):
                 best_t = t
+    if prefer_re is not None and not prefer_re.search(best_t):
+        hits = [t for t in cands if 8 <= len(t) <= 200 and prefer_re.search(t)]
+        if hits:
+            best_t = min(hits, key=len)      # 본문 미리보기보다 짧은 제목 칸을 선택
     url = base_url
     if best_h and not best_h.lower().startswith(("javascript", "#")):
         url = urljoin(base_url, best_h)
     return best_t, url
 
 
-def parse_generic(html_text: str, base_url: str) -> List[Tuple[Optional[datetime], str, str, str]]:
+def parse_generic(html_text: str, base_url: str, prefer_re=None) -> List[Tuple[Optional[datetime], str, str, str]]:
     """게시판 구조(table/ul/div)에 무관하게 '날짜 + 제목' 행을 추출 → (dt, date_str, title, url)"""
     soup = BeautifulSoup(html_text, "html.parser")
     for t in soup(["script", "style", "noscript", "select", "option"]):
@@ -619,7 +633,7 @@ def parse_generic(html_text: str, base_url: str) -> List[Tuple[Optional[datetime
         if len(text) > 1500:      # 목록 행이 아니라 본문/컨테이너
             continue
         dt, date_str = _row_date(row)
-        title, url = _row_title_url(row, base_url)
+        title, url = _row_title_url(row, base_url, prefer_re)
         if dt is None or len(title) < 5 or dt > datetime.now() + timedelta(days=370):
             continue
         key = (date_str, title)
@@ -655,29 +669,34 @@ def _http_get(session: requests.Session, url: str, insecure: bool) -> str:
 
 
 def _title_key(title: str) -> str:
-    # 앞머리 말머리만 제거: [입찰] [긴급] (재공고) (종료) 등. 사업명이 담긴 괄호는 남긴다
-    t = re.sub(r"^(\s*(\[[^\]]{0,12}\]|\((재공고|종료|긴급|마감|정정|취소)\))\s*)+", "", title)
-    return re.sub(r"[\s\W_]+", "", t)
+    return re.sub(r"[\s\W_]+", "", title)
+
+
+def _title_core(title: str) -> str:
+    """포함 관계 비교용: 앞머리 [입찰] 같은 대괄호 말머리만 뗀 제목"""
+    return _title_key(re.sub(r"^(\s*\[[^\]]{0,12}\]\s*)+", "", title))
 
 
 def _dedupe_rows(rows):
+    """한 화면에서 같은 공고가 두 번 잡힌 경우만 합친다.
+    - 제목이 완전히 같고 날짜 차이가 10일 이내(마감일 줄이 따로 잡힌 경우) → 이른 날짜를 등록일로
+    - 한쪽 제목이 다른 쪽에 포함되고 날짜가 같음(펼쳐진 상세·첨부파일명) → 먼저 나온 목록 행 유지
+    재공고처럼 말머리가 다르거나 날짜가 멀리 떨어진 글은 별개 공고로 둔다."""
     kept = []          # [key, dt, date_str, title, url]
     for dt, date_str, title, url in rows:
         key = _title_key(title)
         hit = None
         for k in kept:
-            a, b = (key, k[0]) if len(key) <= len(k[0]) else (k[0], key)
-            if (len(a) >= 6 and a == b) or (len(a) >= 10 and a in b):
+            same = len(key) >= 6 and key == k[0] and abs((dt - k[1]).days) <= 10
+            c1, c2 = _title_core(title), _title_core(k[3])
+            a, b = (c1, c2) if len(c1) <= len(c2) else (c2, c1)
+            inside = len(a) >= 10 and a in b and dt == k[1]
+            if same or inside:
                 hit = k; break
         if hit is None:
             kept.append([key, dt, date_str, title, url])
-        else:
-            if dt < hit[1]:
-                hit[1], hit[2] = dt, date_str
-            if 10 <= len(key) < len(hit[0]):      # 기존 쪽에 첨부파일명 등이 더 붙어 있으면 깔끔한 쪽으로 교체
-                hit[3] = title; hit[0] = key
-            if hit[4] == "" or (url and "artclView" in url):
-                hit[4] = url
+        elif dt < hit[1]:
+            hit[1], hit[2] = dt, date_str
     return [(k[1], k[2], k[3], k[4]) for k in kept]
 
 
@@ -705,7 +724,7 @@ def collect_static(src: Source, days: int, insecure: bool) -> Tuple[List[Unified
     all_rows, seen, page = [], set(), 1
     while page <= src.max_pages:
         url = src.url if page == 1 else src.page_tmpl.format(page=page)
-        rows = parse_generic(_http_get(session, url, insecure), url)
+        rows = parse_generic(_http_get(session, url, insecure), url, None if src.bid_only else BID_RE)
         fresh = [r for r in rows if (r[1], r[2]) not in seen]
         if not fresh:
             break
@@ -774,13 +793,14 @@ def _new_driver():
 
 MENU_HINTS = ["입찰공고", "입찰정보", "입찰안내", "입찰/제안", "구매공고", "사업공고", "제안공고", "입찰", "공고", "공지사항"]
 DEBUG = {"dir": ""}
+RECENT: Dict[str, int] = {}      # 기관별 '기간 내 행 수' (필터 전)
 
 
-def _parse_all_frames(driver, base_url: str, depth: int = 0):
+def _parse_all_frames(driver, base_url: str, depth: int = 0, prefer_re=None):
     """현재 문서 + (i)frame 내부(2단계까지)에서 행을 모아 가장 많이 잡힌 쪽을 사용"""
     best = []
     try:
-        best = parse_generic(driver.page_source, base_url)
+        best = parse_generic(driver.page_source, base_url, prefer_re)
     except Exception:
         pass
     if depth >= 2:
@@ -793,7 +813,7 @@ def _parse_all_frames(driver, base_url: str, depth: int = 0):
         try:
             frames = driver.find_elements(By.CSS_SELECTOR, "iframe, frame")
             driver.switch_to.frame(frames[i])
-            rows = _parse_all_frames(driver, base_url, depth + 1)
+            rows = _parse_all_frames(driver, base_url, depth + 1, prefer_re)
             if len(rows) > len(best):
                 best = rows
         except Exception:
@@ -804,7 +824,7 @@ def _parse_all_frames(driver, base_url: str, depth: int = 0):
     return best
 
 
-def _rendered_rows(driver, base_url: str, tries: int = 8):
+def _rendered_rows(driver, base_url: str, tries: int = 8, prefer_re=None):
     """목록이 그려질 때까지 최대 ~12초 대기(스크롤로 지연 로딩 유도)"""
     rows = []
     for i in range(tries):
@@ -813,7 +833,7 @@ def _rendered_rows(driver, base_url: str, tries: int = 8):
             driver.execute_script("window.scrollTo(0, document.body ? document.body.scrollHeight : 0);")
         except Exception:
             pass
-        rows = _parse_all_frames(driver, base_url)
+        rows = _parse_all_frames(driver, base_url, 0, prefer_re)
         if rows:
             return rows
     return rows
@@ -901,12 +921,13 @@ def collect_selenium(driver, src: Source, days: int) -> Tuple[List[UnifiedNotice
         pass
     all_rows, seen, page = [], set(), 1
     while page <= src.max_pages:
-        rows = _rendered_rows(driver, src.url)
+        pref = None if src.bid_only else BID_RE
+        rows = _rendered_rows(driver, src.url, 8, pref)
         if not rows and page == 1:            # 목록이 안 보이면 메뉴를 눌러 들어가 본다(최대 2회)
             for _ in range(2):
                 if not _click_menu_hint(driver):
                     break
-                rows = _rendered_rows(driver, src.url, tries=4)
+                rows = _rendered_rows(driver, src.url, 4, pref)
                 if rows:
                     break
             if not rows:
@@ -921,6 +942,10 @@ def collect_selenium(driver, src: Source, days: int) -> Tuple[List[UnifiedNotice
         page += 1
         if not _goto_next_page(driver, src, page):
             break
+    notices = _to_notices(src, all_rows, cutoff)
+    RECENT[src.name] = sum(1 for r in all_rows if r[0] >= cutoff)
+    if RECENT[src.name] and not notices:
+        _dump_debug(driver, src)              # 기간 내 글은 있는데 공고 0건 → 원인 확인용 화면 저장
     try:
         handles = driver.window_handles
         for h in handles[1:]:
@@ -928,7 +953,7 @@ def collect_selenium(driver, src: Source, days: int) -> Tuple[List[UnifiedNotice
         driver.switch_to.window(handles[0])
     except Exception:
         pass
-    return _to_notices(src, all_rows, cutoff), len(all_rows)
+    return notices, len(all_rows)
 
 
 def run_selenium_queue(jobs: List[Source], days: int, workers: int, results: dict, status: dict,
@@ -985,12 +1010,12 @@ def run_selenium_queue(jobs: List[Source], days: int, workers: int, results: dic
                         note += f" → static 실패({type(e).__name__})"
                 results[s.name] = items
                 if raw:
-                    status[s.name] = f"{note}: 행 {raw} → 공고 {len(items)}"
+                    status[s.name] = f"{note}: 행 {raw}(기간 내 {RECENT.get(s.name, 0)}) → 공고 {len(items)}"
                 elif "실패" in note:
                     status[s.name] = f"실패: {note}"
                 else:
                     status[s.name] = f"{note}: 목록 행을 찾지 못함"
-                logging.info(f"[{s.name}] 완료 (읽은 행 {raw} → 공고 {len(items)}건) - {note}")
+                logging.info(f"[{s.name}] 완료 (읽은 행 {raw}, 기간 내 {RECENT.get(s.name, 0)} → 공고 {len(items)}건) - {note}")
         except Exception as e:
             logging.error(f"Selenium 드라이버 기동 실패(→ requests로 대체 수집): {str(e)[:300]}")
         finally:
@@ -1090,6 +1115,9 @@ def collect_g2b(name: str, query: dict, days: int, service_key: str, base: str) 
         win_start += timedelta(days=7)
     notices = sorted((v[1] for v in found.values()), key=lambda n: n.date_str, reverse=True)
     if errors and not notices:
+        if "SERVICE_KEY_IS_NOT_REGISTERED" in errors[0]:
+            return notices, ("실패(나라장터 API): 등록되지 않은 서비스키 - ①공공데이터포털에서 '조달청_나라장터 입찰공고정보서비스' "
+                             "활용신청이 승인됐는지 ②일반 인증키(Decoding)를 넣었는지 ③발급 직후라면 1~2시간 뒤 재시도")
         return notices, f"실패(나라장터 API): {errors[0]}"
     return notices, f"나라장터 API: 호출 {calls}회 → 공고 {len(notices)}" + (f" (일부 오류 {len(errors)}건)" if errors else "")
 
