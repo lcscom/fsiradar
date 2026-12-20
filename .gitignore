@@ -6,3 +6,6 @@ __pycache__/
 *.pyc
 .env
 fsi_seen.json
+fsi_config.json
+logs/
+.venv/

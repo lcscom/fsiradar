@@ -402,6 +402,7 @@ def scrape_shinhan(days: int) -> List[UnifiedNotice]:
 # ==========================================
 import html as _html
 import os
+import sys
 import queue
 import threading
 from dataclasses import field
@@ -1105,24 +1106,63 @@ def send_gmail(html_content: str, sender_email: str, app_password: str, receiver
             server.sendmail(sender_email, receivers, msg.as_string())
 
         logging.info(f"이메일 발송 성공: {', '.join(receivers)}")
+        return True
+    except smtplib.SMTPAuthenticationError as e:
+        logging.error(f"이메일 발송 실패(로그인 거부): Gmail 2단계 인증 후 발급한 '앱 비밀번호' 16자리인지 확인하세요. {e}")
     except Exception as e:
         logging.error(f"이메일 발송 실패: {e}")
+    return False
 
 
 # ==========================================
 # 3. 메인 실행부
 # ==========================================
+BASE_DIR = os.path.dirname(os.path.abspath(__file__))
+CONFIG_PATH = os.path.join(BASE_DIR, "fsi_config.json")
+KEYRING_SERVICE = "fsiradar"
+
+
+def load_config() -> dict:
+    """스크립트 폴더의 fsi_config.json (setup_windows.bat 이 생성). 비밀번호는 여기에 저장하지 않음"""
+    import json
+    try:
+        with open(CONFIG_PATH, encoding="utf-8-sig") as f:
+            return json.load(f)
+    except FileNotFoundError:
+        return {}
+    except Exception as e:
+        logging.warning(f"설정 파일을 읽지 못했습니다({CONFIG_PATH}): {e}")
+        return {}
+
+
+def secret_from_keyring(name: str) -> str:
+    """Windows 자격 증명 관리자(keyring)에 저장된 값 조회. 없거나 keyring 미설치면 빈 문자열"""
+    if not name:
+        return ""
+    try:
+        import keyring
+        return keyring.get_password(KEYRING_SERVICE, name) or ""
+    except Exception:
+        return ""
+
+
 def main():
+    for stream in (sys.stdout, sys.stderr):        # Windows 콘솔/작업 스케줄러 로그에서 한글 깨짐 방지
+        try:
+            stream.reconfigure(encoding="utf-8", errors="replace")
+        except Exception:
+            pass
+    cfg = load_config()
     parser = argparse.ArgumentParser(description="금융그룹·전 계열사 입찰공고 수집 및 구글 메일 발송기")
-    parser.add_argument("--days", type=int, default=7, help="최근 N일치 (기본값: 7일)")
-    parser.add_argument("--html", type=str, default="fsi_report.html", help="저장할 HTML 경로")
-    parser.add_argument("--csv", type=str, default="fsi_report.csv", help="저장할 CSV 경로")
+    parser.add_argument("--days", type=int, default=int(cfg.get("days", 7)), help="최근 N일치 (기본값: 7일)")
+    parser.add_argument("--html", type=str, default=os.path.join(BASE_DIR, "fsi_report.html"), help="저장할 HTML 경로")
+    parser.add_argument("--csv", type=str, default=os.path.join(BASE_DIR, "fsi_report.csv"), help="저장할 CSV 경로")
 
     parser.add_argument("--send-email", action="store_true", help="이메일 발송 실행 여부")
-    parser.add_argument("--sender", type=str, help="구글 메일 주소")
+    parser.add_argument("--sender", type=str, default=cfg.get("sender"), help="구글 메일 주소")
     parser.add_argument("--password", type=str, default=os.environ.get("FSI_SMTP_PASSWORD"),
                         help="구글 16자리 앱 비밀번호 (환경변수 FSI_SMTP_PASSWORD 로도 지정 가능)")
-    parser.add_argument("--receiver", type=str, help="수신자 메일 주소 (2개 이상일 경우 콤마로 구분)")
+    parser.add_argument("--receiver", type=str, default=cfg.get("receiver"), help="수신자 메일 주소 (2개 이상일 경우 콤마로 구분)")
 
     parser.add_argument("--only", type=str, default="", help="그룹/기관명 부분일치 필터 (콤마 구분, 예: KB,하나)")
     parser.add_argument("--workers", type=int, default=12, help="정적 수집 동시 실행 수")
@@ -1132,20 +1172,26 @@ def main():
     parser.add_argument("--no-selenium", action="store_true", help="--engine static 과 동일")
     parser.add_argument("--g2b-key", type=str, default=os.environ.get("G2B_SERVICE_KEY", ""),
                         help="공공데이터포털 나라장터 입찰공고정보서비스 인증키(Decoding). 환경변수 G2B_SERVICE_KEY 가능. 없으면 나라장터 수집 생략")
-    parser.add_argument("--g2b-orgs", type=str, default="", help="나라장터 수요기관명 추가 (콤마 구분, 예: 한국수출입은행,신용보증기금)")
+    parser.add_argument("--g2b-orgs", type=str, default=cfg.get("g2b_orgs", ""), help="나라장터 수요기관명 추가 (콤마 구분, 예: 한국수출입은행,신용보증기금)")
     parser.add_argument("--g2b-base", type=str, default=G2B_BASE, help="나라장터 API Base URL")
-    parser.add_argument("--keywords", type=str, default="",
+    parser.add_argument("--keywords", type=str, default=cfg.get("keywords", ""),
                         help="관심 키워드(콤마 구분). 지정 시 제목에 하나라도 포함된 공고만 리포트에 남김")
-    parser.add_argument("--state", type=str, default="",
+    parser.add_argument("--state", type=str, default=cfg.get("state", ""),
                         help="이전 실행 기록 파일(JSON). 지정 시 처음 보는 공고만 NEW 표시")
     parser.add_argument("--headed", action="store_true", help="Chrome 창을 띄워 실행(헤드리스 차단 사이트 대응)")
-    parser.add_argument("--debug-dir", type=str, default="fsi_debug",
+    parser.add_argument("--debug-dir", type=str, default=os.path.join(BASE_DIR, "fsi_debug"),
                         help="목록을 못 읽은 소스의 화면(PNG)·HTML 저장 폴더 (빈 문자열이면 저장 안 함)")
     parser.add_argument("--insecure", action="store_true", help="TLS 인증서 검증 생략(인증서 체인 오류 사이트용)")
     parser.add_argument("--hide-empty", action="store_true", help="공고 0건 기관 행을 리포트에서 제외")
-    parser.add_argument("--status", type=str, default="fsi_status.csv", help="기관별 수집 상태 진단 CSV 경로")
+    parser.add_argument("--status", type=str, default=os.path.join(BASE_DIR, "fsi_status.csv"), help="기관별 수집 상태 진단 CSV 경로")
 
     args = parser.parse_args()
+    if cfg.get("hide_empty"):
+        args.hide_empty = True
+    if not args.password:                           # 인자·환경변수에 없으면 Windows 자격 증명 관리자에서 조회
+        args.password = secret_from_keyring(args.sender)
+    if not args.g2b_key:
+        args.g2b_key = secret_from_keyring("g2b_service_key")
     if args.insecure:
         requests.packages.urllib3.disable_warnings()
 
@@ -1306,11 +1352,13 @@ def main():
 
     if args.send_email:
         if not (args.sender and args.password and args.receiver):
-            logging.error("이메일 발송 실패: --sender, --password, --receiver 옵션을 지정해야 합니다.")
+            logging.error("이메일 발송 실패: 발신 주소·앱 비밀번호·수신 주소가 필요합니다. setup_windows.bat 을 실행하거나 --sender/--password/--receiver 를 지정하세요.")
+            sys.exit(2)
         else:
             today_str = datetime.now().strftime("%Y-%m-%d")
             subject = f"[금융권 입찰공고] {today_str} 수집 리포트 (총 {total_count}건)"
-            send_gmail(html_content, args.sender, args.password, args.receiver, subject)
+            if not send_gmail(html_content, args.sender, args.password, args.receiver, subject):
+                sys.exit(3)
 
 if __name__ == "__main__":
     main()
