@@ -211,7 +211,11 @@ def scrape_ibk(days: int) -> List[UnifiedNotice]:
                 
                 a_tag = title_td.find("a")
                 data_id = a_tag.get("data-id") if a_tag else ""
-                detail_url = f"{url}?dataId={data_id}&noticeNo={notice_no}" if data_id else url
+                # 상세는 원래 POST 폼(rfx_id, bid_cls_tmp)이지만 같은 값을 GET으로 넘겨도 상세가 열린다
+                bid_cls = "spbidnoti"
+                m_cls = re.search(r"biddingNoticeLink\(\s*'[^']*'\s*,\s*'([^']+)'", (a_tag.get("onclick") or "")) if a_tag else None
+                if m_cls: bid_cls = m_cls.group(1)
+                detail_url = f"{url}?rfx_id={data_id}&bid_cls_tmp={bid_cls}&page=1" if data_id else url
                 
                 dt_obj = None
                 for fmt in ("%Y/%m/%d", "%Y.%m.%d", "%Y-%m-%d"):
@@ -452,10 +456,21 @@ SOURCES: List[Source] = [
     Source(G_KB, "KB손해보험 구매포탈", "https://sp.kbinsure.co.kr/index.jsp", bid_only=True),
     Source(G_KB, "KB손해사정", "https://kbsonsa.com/nt400200/"),
     Source(G_KB, "KB자산운용", "https://kbam.co.kr/support/notice"),
+    Source(G_KB, "KB라이프생명", "https://www.kblife.co.kr/customer-common/purchaseBiddingPublicNoticeOffice.do", bid_only=True),
+    Source(G_KB, "KB라이프파트너스", "https://kblifepartners.co.kr/main/page03_04.go"),
+    Source(G_KB, "KB캐피탈", "https://www.kbcapital.co.kr/custCenr/cmknMtrEvnt/cmknMtrList.kbc"),
+    Source(G_KB, "KB신용정보", "https://www.kbci.co.kr/user/introduce/04_2.do", bid_only=True),
+    Source(G_KB, "KB부동산신탁", "https://kbret.co.kr/"),
+    Source(G_KB, "KB데이타시스템", "https://www.kbds.co.kr/"),
     # ---- 신한금융그룹 ----
     Source(G_SH, "신한DS", "https://www.shinhands.co.kr/insight/business-notice", mode="selenium", bid_only=True),
     Source(G_SH, "신한투자증권 전자구매", "https://ebid.shinhansec.com/spLogin.do", bid_only=True),
     Source(G_SH, "신한펀드파트너스", "https://www.shinhanfundpartners.com/tender/", bid_only=True),
+    Source(G_SH, "신한카드", "https://www.shinhancard.com/pconts/html/helpdesk/dataRoom/MOBFM164/MOBFM164R01.html"),
+    Source(G_SH, "신한라이프", "https://www.shinhanlife.co.kr/hp/cdhi0510.do"),
+    Source(G_SH, "신한저축은행", "https://www.shinhansavings.com/SC_0009"),
+    Source(G_SH, "신한라이프케어", "https://shinhanlifecare.com/notice/"),
+    Source(G_SH, "신한캐피탈", "http://www.shcap.co.kr/"),
     # ---- 하나금융그룹 ----
     Source(G_HN, "하나금융지주", "https://www.hanafn.com/mediaRoom/hanaNews/noticeList.do", mode="selenium"),
     Source(G_HN, "하나은행", "https://www.kebhana.com/cont/news/news01/index.jsp", mode="static",
@@ -463,17 +478,28 @@ SOURCES: List[Source] = [
     Source(G_HN, "하나카드", "https://www.hanacard.co.kr/OPP37000000D.web?schID=pcd&mID=OPP37000000D", mode="static", bid_only=True),
     Source(G_HN, "하나생명", "https://www.hanalife.co.kr/cmn/hanaCommunityTenderNoticeList.do", bid_only=True),
     Source(G_HN, "하나손해보험", "https://www.hanainsure.co.kr/w/company/bid/bidList", bid_only=True),
+    Source(G_HN, "하나은행 전자구매", "https://partner.hanabank.com/main.do"),
+    Source(G_HN, "하나캐피탈", "https://www.hanacapital.co.kr/"),
     # ---- 우리금융그룹 ----
     Source(G_WR, "우리금융지주", "https://www.woorifg.com/kor/pr/announcement/list.do"),
     Source(G_WR, "우리은행", "https://spot.wooribank.com/pot/Dream?withyou=BPPBC0038"),
     Source(G_WR, "우리카드", "https://m.wooricard.com/dcmw/yh1/cct/cct02/anc/M1CCT202S04.do", mode="selenium"),
     Source(G_WR, "우리금융캐피탈", "https://www.woorifcapital.com/intro/tndr/list.do", mode="selenium", bid_only=True),
     Source(G_WR, "우리투자증권", "https://www.wooriib.com/ir/ir/announceList.do", mode="selenium"),
+    Source(G_WR, "우리금융저축은행", "https://www.woorisavingsbank.com/"),
+    Source(G_WR, "우리자산신탁", "https://wooriat.com/"),
+    Source(G_WR, "동양생명", "https://www.myangel.co.kr/"),
     # ---- NH농협금융 ----
     Source(G_NH, "농협정보시스템", "https://www.nonghyupit.com/nonghyupit/4485/subview.do", bid_only=True),
     Source(G_NH, "NH농협생명", "https://www.nhlife.co.kr/ho/ci/HOCI0008M00.nhl"),
     Source(G_NH, "NH농협캐피탈",
            "https://www.nhcapital.co.kr/customer/customer/customerManageposts/selectManagepostsNoticeList.nh"),
+    Source(G_NH, "NH농협금융지주",
+           "https://www.nhfngroup.com/user/indexSub.do?codyMenuSeq=1102093359&siteId=nhfngroup", bid_only=True),
+    Source(G_NH, "NH투자증권",
+           "https://ir.nhsec.com/ir/wooriwmBoard/boardList.action?sBoard_Id=132&sType_Cd=3000000000&wooriwm=ir"),
+    Source(G_NH, "NH농협손해보험", "https://www.nhfire.co.kr/"),
+    Source(G_NH, "NH저축은행", "https://www.nhsavingsbank.co.kr/"),
     # ---- IBK ----
     Source(G_IBK, "IBK시스템(전자구매 메인)", "https://epro.ibksystem.co.kr/spLogin.do", mode="static", bid_only=True,
            fallback_for="IBK기업은행"),
@@ -484,14 +510,20 @@ SOURCES: List[Source] = [
     # ---- JB금융그룹 ----
     Source(G_JB, "JB금융그룹", "https://www.jbfg.com/ko/prcenter/notice/bidding.do", bid_only=True),
     Source(G_JB, "광주은행", "https://www.kjbank.com/ib20/mnu/BHPBKIF000000"),
+    Source(G_JB, "전북은행", "https://www.jbbank.co.kr/commonnews.act"),
     # ---- BNK금융그룹 ----
     Source(G_BNK, "BNK시스템", "https://www.bnksys.co.kr/web/ancm/bidInfoList.do", bid_only=True),
     Source(G_BNK, "BNK부산은행", "https://www.busanbank.co.kr/ib20/mnu/BHPBKI392002003"),
     Source(G_BNK, "BNK경남은행", "https://www.knbank.co.kr/ib20/mnu/BHPBKI020100000"),
     Source(G_BNK, "BNK투자증권", "https://www.bnkfn.co.kr/aboutus/disclosure.jspx"),
+    Source(G_BNK, "BNK금융지주", "https://www.bnkfg.com/02/02.jsp"),
+    Source(G_BNK, "BNK통합구매시스템", "https://eps.bnksys.co.kr/opro/main/intro.do", bid_only=True),
     # ---- iM금융그룹 ----
     Source(G_IM, "iM증권", "https://www.imfnsec.com/research/bussiness_indust/re0203.jsp?bid=C_A010", bid_only=True),
     Source(G_IM, "iM라이프", "https://www.imlifeins.co.kr/BD/BD_B010.do", bid_only=True),
+    Source(G_IM, "iM뱅크 협력업체포털", "https://ebid.imbank.co.kr/", bid_only=True),
+    Source(G_IM, "iM캐피탈", "https://www.imcap.co.kr/customer/notice.do"),
+    Source(G_IM, "iM데이터시스템", "https://www.imds.co.kr/ns03.ds"),
     # ---- KDB ----
     Source(G_KDB, "KDB산업은행", "https://www.kdb.co.kr/CHHMMA00N00.act?_mnuId=IHIHIH0001", mode="selenium"),
 ]
@@ -1203,15 +1235,20 @@ def build_html_content(data_dict: Dict[str, List[UnifiedNotice]], days: int, col
     return html
 
 
-def send_gmail(html_content: str, sender_email: str, app_password: str, receiver_arg: str, subject: str):
+def send_gmail(html_content: str, sender_email: str, app_password: str, receiver_arg: str, subject: str,
+               to_addr: str = "lcscom@kakao.com"):
     logging.info("구글 SMTP 연결 및 메일 발송 시도 중...")
     try:
-        receivers = [r.strip() for r in receiver_arg.split(",") if r.strip()]
+        # 받는 사람(To)에는 대표 주소 하나만 표시하고, 실제 수신자는 모두 숨은참조(BCC)로 보낸다.
+        # BCC는 헤더에 쓰지 않고 SMTP 수신 목록에만 넣어야 서로의 주소가 보이지 않는다.
+        to_addr = (to_addr or "").strip() or sender_email
+        bcc = [r.strip() for r in (receiver_arg or "").split(",") if r.strip()]
+        receivers = list(dict.fromkeys([to_addr] + bcc))
 
         msg = MIMEMultipart("alternative")
         msg["Subject"] = subject
         msg["From"] = sender_email
-        msg["To"] = ", ".join(receivers)
+        msg["To"] = to_addr
 
         msg.attach(MIMEText(html_content, "html", "utf-8"))
 
@@ -1219,7 +1256,7 @@ def send_gmail(html_content: str, sender_email: str, app_password: str, receiver
             server.login(sender_email, app_password)
             server.sendmail(sender_email, receivers, msg.as_string())
 
-        logging.info(f"이메일 발송 성공: {', '.join(receivers)}")
+        logging.info(f"이메일 발송 성공: To {to_addr} / BCC {len([r for r in receivers if r != to_addr])}명")
         return True
     except smtplib.SMTPAuthenticationError as e:
         logging.error(f"이메일 발송 실패(로그인 거부): Gmail 2단계 인증 후 발급한 '앱 비밀번호' 16자리인지 확인하세요. {e}")
@@ -1276,7 +1313,8 @@ def main():
     parser.add_argument("--sender", type=str, default=cfg.get("sender"), help="구글 메일 주소")
     parser.add_argument("--password", type=str, default=os.environ.get("FSI_SMTP_PASSWORD"),
                         help="구글 16자리 앱 비밀번호 (환경변수 FSI_SMTP_PASSWORD 로도 지정 가능)")
-    parser.add_argument("--receiver", type=str, default=cfg.get("receiver"), help="수신자 메일 주소 (2개 이상일 경우 콤마로 구분)")
+    parser.add_argument("--receiver", type=str, default=cfg.get("receiver"), help="숨은참조(BCC)로 받을 주소 (2개 이상일 경우 콤마로 구분)")
+    parser.add_argument("--to", type=str, default=cfg.get("to", "lcscom@kakao.com"), help="받는 사람(To)에 표시할 대표 주소")
 
     parser.add_argument("--only", type=str, default="", help="그룹/기관명 부분일치 필터 (콤마 구분, 예: KB,하나)")
     parser.add_argument("--workers", type=int, default=12, help="정적 수집 동시 실행 수")
@@ -1473,7 +1511,7 @@ def main():
         else:
             today_str = datetime.now().strftime("%Y-%m-%d")
             subject = f"[금융권 입찰공고] {today_str} 수집 리포트 (총 {total_count}건)"
-            if not send_gmail(html_content, args.sender, args.password, args.receiver, subject):
+            if not send_gmail(html_content, args.sender, args.password, args.receiver, subject, args.to):
                 sys.exit(3)
 
 if __name__ == "__main__":

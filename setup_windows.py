@@ -55,7 +55,7 @@ def main():
             break
         print("  → 메일 주소 형식이 아닙니다.")
     while True:
-        receiver = ask("받는 주소 (여러 명은 콤마로 구분)", cfg.get("receiver", sender))
+        receiver = ask("숨은참조(BCC)로 받을 주소 (여러 명은 콤마로 구분, To는 lcscom@kakao.com 고정)", cfg.get("receiver", sender))
         parts = [r.strip() for r in receiver.split(",") if r.strip()]
         if parts and all(EMAIL_RE.match(r) for r in parts):
             receiver = ",".join(parts)
