@@ -5,3 +5,4 @@ fsi_debug/
 __pycache__/
 *.pyc
 .env
+fsi_seen.json

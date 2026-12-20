@@ -935,6 +935,102 @@ def run_selenium_queue(jobs: List[Source], days: int, workers: int, results: dic
 
 
 # ==========================================
+# 1-3. 나라장터(조달청 입찰공고정보서비스) API — 공공기관 계열(IBK·KDB 등)
+# ==========================================
+# 공공데이터포털 '조달청_나라장터 입찰공고정보서비스'(15129394). 요청 조회기간은 최대 7일 → 7일 단위로 나눠 호출
+G2B_BASE = "https://apis.data.go.kr/1230000/ad/BidPublicInfoService02"
+G2B_OPS = [("용역", "getBidPblancListInfoServcPPSSrch"), ("물품", "getBidPblancListInfoThngPPSSrch"),
+           ("공사", "getBidPblancListInfoCnstwkPPSSrch"), ("외자", "getBidPblancListInfoFrgcptPPSSrch")]
+# (리포트 기관명, 그룹, 검색 파라미터) — dminsttNm: 수요기관명, ntceInsttNm: 공고기관명
+G2B_ORGS = [
+    ("IBK기업은행(나라장터)", G_IBK, {"dminsttNm": "중소기업은행"}),
+    ("KDB산업은행(나라장터)", G_KDB, {"dminsttNm": "한국산업은행"}),
+]
+
+
+def _g2b_items(payload) -> list:
+    body = (payload.get("response") or payload).get("body") or {}
+    items = body.get("items") or []
+    if isinstance(items, dict):
+        items = items.get("item") or []
+    if isinstance(items, dict):
+        items = [items]
+    return items, int(body.get("totalCount") or 0)
+
+
+def collect_g2b(name: str, query: dict, days: int, service_key: str, base: str) -> Tuple[List[UnifiedNotice], str]:
+    """나라장터 API 수집 → (공고목록, 상태문자열). 공고게시일시 기준(inqryDiv=1)"""
+    now = datetime.now()
+    start = (now - timedelta(days=days)).replace(hour=0, minute=0, second=0, microsecond=0)
+    session = requests.Session()
+    found, errors, calls = {}, [], 0
+    win_start = start
+    while win_start < now:
+        win_end = min(win_start + timedelta(days=7) - timedelta(minutes=1), now)
+        for kind, op in G2B_OPS:
+            page = 1
+            while page <= 10:
+                params = {"serviceKey": service_key, "pageNo": page, "numOfRows": 100, "type": "json", "inqryDiv": 1,
+                          "inqryBgnDt": win_start.strftime("%Y%m%d%H%M"), "inqryEndDt": win_end.strftime("%Y%m%d%H%M")}
+                params.update(query)
+                try:
+                    r = session.get(f"{base.rstrip('/')}/{op}", params=params, timeout=20)
+                    calls += 1
+                    r.raise_for_status()
+                    payload = r.json()
+                    header = (payload.get("response") or payload).get("header") or {}
+                    if str(header.get("resultCode", "00")) not in ("00", "0"):
+                        raise RuntimeError(f"{header.get('resultCode')} {header.get('resultMsg')}")
+                    items, total = _g2b_items(payload)
+                except Exception as e:
+                    errors.append(f"{kind}:{type(e).__name__}:{str(e)[:80]}")
+                    break
+                for it in items:
+                    no = str(it.get("bidNtceNo") or "")
+                    title = str(it.get("bidNtceNm") or "").strip()
+                    dt, date_str = _parse_date(str(it.get("bidNtceDt") or it.get("rgstDt") or ""))
+                    if not title or dt is None:
+                        continue
+                    url = it.get("bidNtceDtlUrl") or it.get("bidNtceUrl") or "https://www.g2b.go.kr"
+                    key = no or (date_str, title)
+                    ordv = str(it.get("bidNtceOrd") or "")
+                    if key not in found or ordv >= found[key][0]:      # 정정공고는 최신 차수만
+                        found[key] = (ordv, UnifiedNotice(bank=name, date_str=date_str, title=f"[{kind}] {title}",
+                                                           url=url, is_new=check_is_new(dt)))
+                if page * 100 >= total or not items:
+                    break
+                page += 1
+        win_start += timedelta(days=7)
+    notices = sorted((v[1] for v in found.values()), key=lambda n: n.date_str, reverse=True)
+    if errors and not notices:
+        return notices, f"실패(나라장터 API): {errors[0]}"
+    return notices, f"나라장터 API: 호출 {calls}회 → 공고 {len(notices)}" + (f" (일부 오류 {len(errors)}건)" if errors else "")
+
+
+def apply_state(data: Dict[str, List[UnifiedNotice]], path: str):
+    """이전 실행에서 본 공고를 기록해 두고, 처음 보는 공고만 NEW로 표시 (체크포인트 방식)"""
+    import json
+    seen = {}
+    if os.path.exists(path):
+        try:
+            with open(path, encoding="utf-8") as f:
+                seen = json.load(f)
+        except Exception:
+            seen = {}
+    first_run, today = not seen, datetime.now().strftime("%Y-%m-%d")
+    for items in data.values():
+        for it in items:
+            key = f"{it.bank}|{it.date_str}|{it.title}"
+            if not first_run:                       # 첫 실행은 기존 기준(오늘·어제) 유지
+                it.is_new = key not in seen
+            seen.setdefault(key, today)
+    limit = (datetime.now() - timedelta(days=180)).strftime("%Y-%m-%d")
+    seen = {k: v for k, v in seen.items() if v >= limit}
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(seen, f, ensure_ascii=False, indent=0)
+
+
+# ==========================================
 # 2. HTML 생성 및 구글 SMTP 발송 (출력 포맷 기존과 동일)
 # ==========================================
 def build_html_content(data_dict: Dict[str, List[UnifiedNotice]], days: int, colors: Dict[str, str],
@@ -1034,6 +1130,14 @@ def main():
                         help="selenium(기본): 전 소스를 Chrome으로 렌더링 수집 / auto: requests 우선, 실패 시 Selenium / static: requests만")
     parser.add_argument("--selenium-workers", type=int, default=4, help="Selenium(Chrome) 동시 실행 수")
     parser.add_argument("--no-selenium", action="store_true", help="--engine static 과 동일")
+    parser.add_argument("--g2b-key", type=str, default=os.environ.get("G2B_SERVICE_KEY", ""),
+                        help="공공데이터포털 나라장터 입찰공고정보서비스 인증키(Decoding). 환경변수 G2B_SERVICE_KEY 가능. 없으면 나라장터 수집 생략")
+    parser.add_argument("--g2b-orgs", type=str, default="", help="나라장터 수요기관명 추가 (콤마 구분, 예: 한국수출입은행,신용보증기금)")
+    parser.add_argument("--g2b-base", type=str, default=G2B_BASE, help="나라장터 API Base URL")
+    parser.add_argument("--keywords", type=str, default="",
+                        help="관심 키워드(콤마 구분). 지정 시 제목에 하나라도 포함된 공고만 리포트에 남김")
+    parser.add_argument("--state", type=str, default="",
+                        help="이전 실행 기록 파일(JSON). 지정 시 처음 보는 공고만 NEW 표시")
     parser.add_argument("--headed", action="store_true", help="Chrome 창을 띄워 실행(헤드리스 차단 사이트 대응)")
     parser.add_argument("--debug-dir", type=str, default="fsi_debug",
                         help="목록을 못 읽은 소스의 화면(PNG)·HTML 저장 폴더 (빈 문자열이면 저장 안 함)")
@@ -1127,6 +1231,24 @@ def main():
         except Exception as e:
             logging.warning(f"[{fb.name}] 대체 수집 실패: {type(e).__name__}")
 
+    # 나라장터 API (인증키가 있을 때만)
+    g2b_orgs = [o for o in G2B_ORGS if wanted(o[1], o[0])]
+    for extra in [x.strip() for x in args.g2b_orgs.split(",") if x.strip()]:
+        g2b_orgs.append((f"{extra}(나라장터)", "나라장터", {"dminsttNm": extra}))
+    if args.g2b_key and g2b_orgs:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
+            futs = {executor.submit(collect_g2b, n, q, args.days, args.g2b_key, args.g2b_base): n for n, g, q in g2b_orgs}
+            for fut in concurrent.futures.as_completed(futs):
+                n = futs[fut]
+                try:
+                    all_data[n], status[n] = fut.result()
+                except Exception as e:
+                    all_data[n], status[n] = [], f"실패(나라장터 API): {type(e).__name__}"
+                logging.info(f"[{n}] {status[n]}")
+    elif g2b_orgs:
+        g2b_orgs = []
+        logging.info("나라장터 API 생략: --g2b-key 또는 환경변수 G2B_SERVICE_KEY 미지정")
+
     # 출력 순서: 그룹 순 → (기존 전용 수집기 → 레지스트리 순)
     ordered_names, colors = [], {}
     legacy_colors = {"KB국민은행": "#ffbc00", "하나금융TI": "#008485", "IBK기업은행": "#0056a6",
@@ -1138,9 +1260,20 @@ def main():
         for s in primary:
             if s.group == g:
                 ordered_names.append(s.name); colors[s.name] = GROUP_COLORS[g]
+        for n, og, _ in g2b_orgs:
+            if og == g:
+                ordered_names.append(n); colors[n] = GROUP_COLORS[g]
+    for n, og, _ in g2b_orgs:
+        if og not in GROUP_ORDER:
+            ordered_names.append(n); colors[n] = "#555"
 
     failed = {n: st for n, st in status.items() if st.startswith("실패") or "찾지 못함" in st}
     ordered_data = {n: all_data.get(n, []) for n in ordered_names}
+    kws = [k.strip().lower() for k in args.keywords.split(",") if k.strip()]
+    if kws:
+        ordered_data = {n: [it for it in v if any(k in it.title.lower() for k in kws)] for n, v in ordered_data.items()}
+    if args.state:
+        apply_state(ordered_data, args.state)
     if args.hide_empty:
         ordered_data = {n: v for n, v in ordered_data.items() if v or n in failed}
 
