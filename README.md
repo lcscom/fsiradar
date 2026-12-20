@@ -1,1 +1,42 @@
 # fsiradar
+
+금융그룹·계열사 입찰공고를 모아 HTML·CSV 리포트로 만들고, 필요하면 Gmail로 보내는 수집기입니다.
+
+## 대상
+
+10개 그룹 45개 기관: KB, 신한, 하나, 우리, NH농협, IBK, JB, BNK, iM, KDB.
+기관 목록과 URL은 `fsi_bid_collector.py`의 `LEGACY`(전용 수집기 6개)와 `SOURCES`(범용 수집 39개)에 있습니다.
+
+## 실행
+
+```
+pip install -r requirements.txt
+python fsi_bid_collector.py --days 7
+```
+
+결과물:
+
+- `fsi_report.html`, `fsi_report.csv`: 수집 결과
+- `fsi_status.csv`: 기관별 수집 상태(읽은 행 수, 실패 사유, 목록 URL)
+- `fsi_debug/`: 목록을 못 읽은 기관의 화면(PNG)과 HTML
+
+## 주요 옵션
+
+| 옵션 | 설명 |
+|---|---|
+| `--engine selenium\|auto\|static` | 기본은 selenium(Chrome으로 렌더링 후 수집). auto는 requests 우선, static은 requests만 |
+| `--only KB,하나` | 그룹/기관명 부분일치로 일부만 수집 |
+| `--headed` | Chrome 창을 띄워 실행(헤드리스 차단 사이트용) |
+| `--hide-empty` | 공고 0건 기관을 리포트에서 제외 |
+| `--selenium-workers 4` | 동시에 띄울 Chrome 수 |
+| `--insecure` | TLS 인증서 검증 생략 |
+| `--send-email --sender --receiver` | Gmail 발송. 앱 비밀번호는 환경변수 `FSI_SMTP_PASSWORD` 권장 |
+
+환경변수 `CHROMEDRIVER`(드라이버 경로), `CHROME_BINARY`(Chrome 경로)로 브라우저를 직접 지정할 수 있습니다.
+
+## 알려진 한계
+
+- 범용 수집 39개 소스는 실제 사이트 대상 전체 실행 검증이 끝나지 않았습니다. 첫 실행 후 `fsi_status.csv`로 실패 기관을 확인하세요.
+- 신한DS, BNK시스템, 신한투자증권 전자구매, 하나손해보험은 해외 IP 접속을 막는 것으로 보여 국내에서 실행해야 합니다.
+- 일반 공지 게시판은 입찰·제안요청·RFP 등 키워드가 있는 글만 남기므로, 키워드 없는 입찰성 공고는 빠질 수 있습니다.
+- 공개 입찰 게시판을 찾지 못한 계열사(KB캐피탈·라이프, 전북은행, JB우리캐피탈, iM뱅크 등)는 포함되지 않았습니다.

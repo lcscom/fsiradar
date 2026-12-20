@@ -1,0 +1,7 @@
+fsi_report.html
+fsi_report.csv
+fsi_status.csv
+fsi_debug/
+__pycache__/
+*.pyc
+.env

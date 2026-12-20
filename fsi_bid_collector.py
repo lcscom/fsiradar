@@ -1,0 +1,1183 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+
+import argparse
+import re
+import time
+import csv
+import logging
+import smtplib
+import concurrent.futures
+from email.mime.text import MIMEText
+from email.mime.multipart import MIMEMultipart
+from dataclasses import dataclass
+from datetime import datetime, timedelta
+from typing import List, Dict
+
+import requests
+from bs4 import BeautifulSoup
+
+try:
+    from selenium import webdriver
+    from selenium.webdriver.chrome.options import Options
+    from selenium.webdriver.chrome.service import Service
+    from selenium.webdriver.common.by import By
+    from selenium.webdriver.support import expected_conditions as EC
+    from selenium.webdriver.support.ui import WebDriverWait
+    from webdriver_manager.chrome import ChromeDriverManager
+    HAS_SELENIUM = True
+except ImportError:
+    HAS_SELENIUM = False
+
+# ==========================================
+# 0. 로깅 및 기본 설정
+# ==========================================
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(message)s",
+    datefmt="%H:%M:%S"
+)
+
+@dataclass
+class UnifiedNotice:
+    bank: str
+    date_str: str
+    title: str
+    url: str
+    is_new: bool = False
+
+def retry(retries=3, delay=2):
+    def decorator(func):
+        def wrapper(*args, **kwargs):
+            for attempt in range(1, retries + 1):
+                try:
+                    return func(*args, **kwargs)
+                except Exception as e:
+                    logging.warning(f"[{func.__name__}] {attempt}/{retries} 시도 실패: {e}")
+                    if attempt == retries:
+                        logging.error(f"[{func.__name__}] 최종 실패.")
+                        return []
+                    time.sleep(delay)
+        return wrapper
+    return decorator
+
+def check_is_new(dt_obj: datetime) -> bool:
+    if not dt_obj:
+        return False
+    today = datetime.now().date()
+    yesterday = today - timedelta(days=1)
+    target_date = dt_obj.date()
+    return target_date in (today, yesterday)
+
+# ==========================================
+# 1. 기관별 파싱 로직
+# ==========================================
+
+@retry(retries=3, delay=3)
+def scrape_kb(days: int) -> List[UnifiedNotice]:
+    logging.info("[KB국민은행] 수집 시작")
+    cutoff_date = datetime.now() - timedelta(days=days)
+    session = requests.Session()
+    list_url = "https://omoney.kbstar.com/quics?page=C018592"
+    headers = {"User-Agent": "Mozilla/5.0"}
+    
+    results = []
+    page, stop, first_html = 1, False, ""
+    while not stop:
+        if page == 1:
+            r = session.get(list_url, headers=headers, timeout=10)
+            first_html = html = r.text
+        else:
+            form = BeautifulSoup(first_html, "html.parser").find("form", id=lambda x: x and x.startswith("pageinput"))
+            if not form: break
+            form_data = {inp.get("name"): inp.get("value", "") for inp in form.find_all("input") if inp.get("name")}
+            form_data.update({"viewPage": str(page), "NEXT_TAG_PAGE": str(page)})
+            action = form.get("action", "")
+            if not action.startswith("http"): action = f"https://omoney.kbstar.com/{action.lstrip('/')}"
+            html = session.post(action, data=form_data, headers=headers, timeout=10).text
+            
+        table = BeautifulSoup(html, "html.parser").select_one("table.tbl_list")
+        if not table: break
+        
+        valid = 0
+        for tr in table.find_all("tr"):
+            t_td, d_td = tr.select_one("td.left"), tr.select_one("td.date")
+            if not (t_td and d_td): continue
+            
+            date_str = d_td.get_text(strip=True)
+            dt_obj = None
+            try:
+                dt_obj = datetime.strptime(date_str, "%Y.%m.%d")
+                if dt_obj < cutoff_date: stop = True; break
+            except: pass
+            
+            a_tag = t_td.select_one("a")
+            detail_url = list_url
+            if a_tag and "fs_gotoView" in a_tag.get("onclick", ""):
+                bid, aid = [p.strip() for p in a_tag["onclick"].split("fs_gotoView(")[1].split(")")[0].split(",")]
+                detail_url = f"{list_url}&boardId={bid}&compId=b031439&articleId={aid}&bbsMode=view&viewPage=1"
+
+            results.append(UnifiedNotice(
+                bank="KB국민은행", date_str=date_str, title=t_td.get_text(strip=True), url=detail_url,
+                is_new=check_is_new(dt_obj)
+            ))
+            valid += 1
+        if stop or valid == 0: break
+        page += 1
+        
+    logging.info(f"[KB국민은행] 완료 ({len(results)}건)")
+    return results
+
+@retry(retries=3, delay=3)
+def scrape_hana(days: int) -> List[UnifiedNotice]:
+    logging.info("[하나금융TI] 수집 시작")
+    cutoff_date = datetime.now() - timedelta(days=days)
+    LOGIN_URL = "https://tipartner.hanati.co.kr/spLogin.do"
+    LIST_API = "https://tipartner.hanati.co.kr/sp/mn/bidding/bidNoticeLink.do"
+    
+    session = requests.Session()
+    headers = {"User-Agent": "Mozilla/5.0", "Referer": LOGIN_URL, "X-Requested-With": "XMLHttpRequest"}
+    
+    results = []
+    page, stop = 1, False
+    while not stop:
+        resp = session.get(LOGIN_URL, headers=headers, timeout=10)
+        csrf = BeautifulSoup(resp.text, "html.parser").find("meta", {"name": "_csrf"}).get("content")
+        headers["X-CSRF-TOKEN"] = csrf
+        
+        r = session.post(LIST_API, headers=headers, data={"post_no": "", "page": str(page), "_csrf": csrf}, timeout=10)
+        table = BeautifulSoup(r.text, "html.parser").select_one("table.notice")
+        if not table or len(table.find_all("tr")) <= 1: break
+        
+        for tr in table.find_all("tr"):
+            tds = tr.find_all("td")
+            if len(tds) < 5: continue
+            
+            date_str = tds[4].get_text(strip=True)
+            dt_obj = None
+            try:
+                dt_obj = datetime.strptime(date_str, "%Y-%m-%d")
+                if dt_obj < cutoff_date: stop = True; break
+            except: pass
+                
+            results.append(UnifiedNotice(
+                bank="하나금융TI", date_str=date_str, title=tds[1].get_text(strip=True), url=LOGIN_URL,
+                is_new=check_is_new(dt_obj)
+            ))
+        if stop: break
+        page += 1
+        
+    logging.info(f"[하나금융TI] 완료 ({len(results)}건)")
+    return results
+
+@retry(retries=2, delay=5)
+def scrape_ibk(days: int) -> List[UnifiedNotice]:
+    logging.info("[IBK기업은행] 수집 시작")
+    if not HAS_SELENIUM:
+        logging.warning("[IBK기업은행] Selenium 미설치로 수집 생략")
+        return []
+        
+    cutoff_date = datetime.now() - timedelta(days=days)
+    options = Options()
+    options.add_argument("--headless=new")
+    options.add_argument("--no-sandbox")
+    options.add_argument("--disable-dev-shm-usage")
+    
+    driver = webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=options)
+    results = []
+    
+    try:
+        url = "https://epro.ibksystem.co.kr/sp/login/bidding/biddingNoticeLink.do"
+        driver.get(url)
+        WebDriverWait(driver, 15).until(EC.presence_of_element_located((By.XPATH, "//table")))
+        
+        page, stop = 1, False
+        while not stop:
+            table = BeautifulSoup(driver.page_source, "html.parser").find("table")
+            if not table: break
+            
+            valid_in_page = 0
+            for tr in table.find_all("tr"):
+                tds = tr.find_all("td")
+                if len(tds) < 6: continue
+                
+                notice_no = tds[1].get_text(strip=True)
+                title_td = tds[3]
+                title = title_td.get_text(strip=True)
+                date_str = tds[4].get_text(strip=True)
+                
+                a_tag = title_td.find("a")
+                data_id = a_tag.get("data-id") if a_tag else ""
+                detail_url = f"{url}?dataId={data_id}&noticeNo={notice_no}" if data_id else url
+                
+                dt_obj = None
+                for fmt in ("%Y/%m/%d", "%Y.%m.%d", "%Y-%m-%d"):
+                    try: dt_obj = datetime.strptime(date_str, fmt); break
+                    except: pass
+                
+                if dt_obj and dt_obj < cutoff_date:
+                    stop = True; break
+                    
+                results.append(UnifiedNotice(
+                    bank="IBK기업은행", date_str=date_str, title=title, url=detail_url,
+                    is_new=check_is_new(dt_obj)
+                ))
+                valid_in_page += 1
+                
+            if stop or valid_in_page == 0: break
+            page += 1
+            try:
+                driver.find_element(By.XPATH, f"//a[normalize-space(text())='{page}']").click()
+                time.sleep(1.5)
+            except: break
+    finally:
+        driver.quit()
+        
+    logging.info(f"[IBK기업은행] 완료 ({len(results)}건)")
+    return results
+
+@retry(retries=3, delay=3)
+def scrape_nh(days: int) -> List[UnifiedNotice]:
+    logging.info("[농협] 수집 시작")
+    cutoff_date = datetime.now() - timedelta(days=days)
+    session = requests.Session()
+    session.headers.update({
+        "User-Agent": "Mozilla/5.0",
+        "Referer": "https://www.nonghyup.com/ecenter/bid/bidList.do",
+    })
+    
+    list_url = "https://www.nonghyup.com/ecenter/bid/bidList.do"
+    page, results, stop = 1, [], False
+
+    while not stop:
+        resp = session.get(list_url, params={"intgBsnBlbdGrpC": "BBSMSTR_000000000019", "pageIndex": str(page)}, timeout=10)
+        soup = BeautifulSoup(resp.text, "html.parser")
+        rows = soup.find_all(['tr', 'li'])
+        
+        valid = 0
+        for row in rows:
+            link = row.find(lambda t: t.has_attr('onclick') and bool(re.search(r"['\"](\d{4,6})['\"]", t['onclick'])))
+            if not link: continue
+            
+            sqno = re.search(r"['\"](\d{4,6})['\"]", link['onclick']).group(1)
+            date_match = re.search(r"(20\d{2})[-./](\d{2})[-./](\d{2})", row.get_text())
+            
+            dt_obj = None
+            if date_match:
+                date_str = f"{date_match.group(1)}.{date_match.group(2)}.{date_match.group(3)}"
+                try:
+                    dt_obj = datetime.strptime(date_str, "%Y.%m.%d")
+                    if dt_obj < cutoff_date: stop = True; break
+                except: pass
+            else:
+                date_str = "알수없음"
+                
+            detail_url = f"https://www.nonghyup.com/ecenter/bid/bidView.do?intgBsnBlbdGrpC=BBSMSTR_000000000019&blbdSqno={sqno}&pageIndex=1"
+            d_resp = session.get("https://www.nonghyup.com/ecenter/bid/bidView.do", params={"intgBsnBlbdGrpC": "BBSMSTR_000000000019", "blbdSqno": sqno, "pageIndex": "1"}, timeout=10)
+            d_soup = BeautifulSoup(d_resp.text, "html.parser")
+            
+            meta = {el.get_text(strip=True): el.find_next_sibling(['td', 'dd', 'span']).get_text(strip=True) 
+                    for el in d_soup.find_all(['th', 'dt', 'span']) 
+                    if el.get_text(strip=True) in ['등록일', '담당부서'] and el.find_next_sibling(['td', 'dd', 'span'])}
+            
+            title_tag = d_soup.find(['h3', 'h4', 'div', 'p'], class_=re.compile(r"title|tit", re.I))
+            title = title_tag.get_text(" ", strip=True) if title_tag else (d_soup.find("title").get_text(strip=True) if d_soup.find("title") else "제목 없음")
+            for k, v in meta.items(): title = title.replace(k, "").replace(v, "")
+            
+            results.append(UnifiedNotice(
+                bank="농협", date_str=date_str, title=title.strip()[:100], url=detail_url,
+                is_new=check_is_new(dt_obj)
+            ))
+            valid += 1
+            
+        if stop or valid == 0: break
+        page += 1
+        
+    logging.info(f"[농협] 완료 ({len(results)}건)")
+    return results
+
+@retry(retries=3, delay=3)
+def scrape_woori(days: int) -> List[UnifiedNotice]:
+    logging.info("[우리에프아이에스] 수집 시작")
+    cutoff_date = datetime.now() - timedelta(days=days)
+    url = "https://www.woorifis.com/kor/company/announceList"
+    
+    results = []
+    resp = requests.get(url, headers={"User-Agent": "Mozilla/5.0"}, timeout=10)
+    table = BeautifulSoup(resp.text, "html.parser").find("table")
+    
+    if table:
+        for tr in table.find_all("tr")[1:]:
+            tds = tr.find_all("td")
+            if len(tds) < 4: continue
+            
+            date_str = tds[3].get_text(strip=True)
+            dt_obj = None
+            try:
+                dt_obj = datetime.strptime(date_str, "%Y.%m.%d")
+                if dt_obj < cutoff_date: break
+            except: pass
+                
+            board_id = re.search(r"boardId=(\d+)", tds[2].find("a")["href"]).group(1) if tds[2].find("a") and "boardId=" in tds[2].find("a").get("href", "") else ""
+            
+            results.append(UnifiedNotice(
+                bank="우리에프아이에스", date_str=date_str, title=tds[2].get_text(strip=True), 
+                url=f"https://www.woorifis.com/kor/company/announceDetail?boardId={board_id}" if board_id else url,
+                is_new=check_is_new(dt_obj)
+            ))
+            
+    logging.info(f"[우리에프아이에스] 완료 ({len(results)}건)")
+    return results
+
+@retry(retries=2, delay=5)
+def scrape_shinhan(days: int) -> List[UnifiedNotice]:
+    logging.info("[신한금융그룹] 수집 시작 (Selenium)")
+    if not HAS_SELENIUM:
+        logging.warning("[신한금융그룹] Selenium 미설치로 수집 생략")
+        return []
+        
+    cutoff_date = datetime.now() - timedelta(days=days)
+    base_domain = "https://shinhangroup.com"
+    list_url = f"{base_domain}/kr/pr/notice"
+    
+    options = Options()
+    options.add_argument("--headless=new")
+    options.add_argument("--no-sandbox")
+    options.add_argument("--disable-dev-shm-usage")
+    options.add_argument("user-agent=Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
+    
+    driver = webdriver.Chrome(service=Service(ChromeDriverManager().install()), options=options)
+    results = []
+    
+    try:
+        driver.get(list_url)
+        WebDriverWait(driver, 15).until(
+            EC.presence_of_element_located((By.CLASS_NAME, "txts"))
+        )
+        time.sleep(1)
+        
+        soup = BeautifulSoup(driver.page_source, "html.parser")
+        a_tags = soup.find_all("a", class_="txts")
+        
+        for a_tag in a_tags:
+            title = a_tag.get_text(strip=True)
+            if not title: continue
+            
+            parent = a_tag.parent
+            date_match = None
+            for _ in range(3):
+                if parent and parent.name not in ['body', 'html']:
+                    row_text = parent.get_text()
+                    date_match = re.search(r"(20\d{2})[-./](\d{2})[-./](\d{2})", row_text)
+                    if date_match: break
+                    parent = parent.parent
+                else:
+                    break
+            
+            dt_obj = None
+            if date_match:
+                date_str = f"{date_match.group(1)}.{date_match.group(2)}.{date_match.group(3)}"
+                try:
+                    dt_obj = datetime.strptime(date_str, "%Y.%m.%d")
+                    if dt_obj < cutoff_date: continue
+                except: pass
+            else:
+                date_str = "알수없음"
+                
+            results.append(UnifiedNotice(
+                bank="신한금융그룹", date_str=date_str, title=title, url=list_url,
+                is_new=check_is_new(dt_obj)
+            ))
+            
+    except Exception as e:
+        logging.error(f"[신한금융그룹] 파싱 중 오류 발생: {e}")
+    finally:
+        driver.quit()
+        
+    logging.info(f"[신한금융그룹] 완료 ({len(results)}건)")
+    return results
+
+# ==========================================
+# 1-2. 확장: 그룹·계열사 레지스트리 + 범용 파서
+# ==========================================
+import html as _html
+import os
+import queue
+import threading
+from dataclasses import field
+from typing import Optional, Tuple
+from urllib.parse import urljoin
+
+UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+      "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
+
+# 일반 공지 게시판에서 입찰성 공고만 남기는 필터
+BID_RE = re.compile(
+    r"입찰|제안\s*요청|제안\s*공고|제안서|RFP|RFI|정보\s*요청서|사전\s*규격|재공고|"
+    r"(사업자|업체|대행사|운영사|공급사|수행사|협력사|파트너)\s*(선정|모집)|견적|단가\s*계약|"
+    r"구매\s*공고|사업\s*공고|용역\s*공고|도입\s*공고", re.I)
+BID_EXCLUDE_RE = re.compile(r"채용|주주총회|합병|공매|경매|신주|배당|약관")
+
+DATE4_RE = re.compile(r"(20\d{2})\s*[-./년]\s*(\d{1,2})\s*[-./월]\s*(\d{1,2})")
+DATE2_RE = re.compile(r"(?<![\d./-])(\d{2})[./-](\d{2})[./-](\d{2})(?![\d./-])")
+NOISE_RE = re.compile(r"\[\s*마감\s*\]|등록일시?|작성일|게시일|공고일|조회수?\s*[ㆍ:·]?\s*[\d,]*|첨부파일(\(\d+\))?|새\s*글|\bNEW\b|\bN\b", re.I)
+ROW_TAGS = ("tr", "li", "dl", "article")
+
+
+@dataclass
+class Source:
+    group: str                      # 금융그룹
+    name: str                       # 출력 '기관' 컬럼에 표시되는 이름
+    url: str                        # 목록 페이지
+    mode: str = "auto"              # static | selenium | auto(정적 실패 시 Selenium 재시도)
+    bid_only: bool = False          # True: 입찰 전용 게시판(필터 없음) / False: 일반 공지 → 키워드 필터
+    page_tmpl: str = ""             # 2페이지 이후 URL 템플릿 ({page})
+    max_pages: int = 5
+    fallback_for: str = ""          # 지정 시, 해당 기관 결과가 0건일 때만 대체 수집
+
+
+G_KB, G_SH, G_HN, G_WR, G_NH, G_IBK, G_JB, G_BNK, G_IM, G_KDB = (
+    "KB금융", "신한금융", "하나금융", "우리금융", "NH농협금융", "IBK금융", "JB금융", "BNK금융", "iM금융", "KDB")
+
+SOURCES: List[Source] = [
+    # ---- KB금융그룹 ----
+    Source(G_KB, "KB금융지주", "https://www.kbfg.com/kor/pr/notice/list.htm", mode="selenium"),
+    Source(G_KB, "KB국민은행 e구매(공개입찰)", "https://okbfex.kbstar.com/quics?page=C055227", bid_only=True),
+    Source(G_KB, "KB국민카드", "https://card.kbcard.com/SVC/DVIEW/HSEMCXCRSCTC0001"),
+    Source(G_KB, "KB국민카드 e-구매", "https://egume.kbcard.com/spLogin.do", bid_only=True),
+    Source(G_KB, "KB증권", "https://www.kbsec.com/go.able?linkcd=m50020022", bid_only=True),
+    Source(G_KB, "KB손해보험 구매포탈", "https://sp.kbinsure.co.kr/index.jsp", bid_only=True),
+    Source(G_KB, "KB손해사정", "https://kbsonsa.com/nt400200/"),
+    Source(G_KB, "KB자산운용", "https://kbam.co.kr/support/notice"),
+    # ---- 신한금융그룹 ----
+    Source(G_SH, "신한DS", "https://www.shinhands.co.kr/insight/business-notice", mode="selenium", bid_only=True),
+    Source(G_SH, "신한은행 전자구매", "https://ebiz.shinhan.com/", bid_only=True),
+    Source(G_SH, "신한카드 전자구매", "https://newepro.shinhancard.com/", bid_only=True),
+    Source(G_SH, "신한투자증권 전자구매", "https://ebid.shinhansec.com/spLogin.do", bid_only=True),
+    Source(G_SH, "신한펀드파트너스", "https://www.shinhanfundpartners.com/tender/", bid_only=True),
+    # ---- 하나금융그룹 ----
+    Source(G_HN, "하나금융지주", "https://www.hanafn.com/mediaRoom/hanaNews/noticeList.do", mode="selenium"),
+    Source(G_HN, "하나은행", "https://www.kebhana.com/cont/news/news01/index.jsp", mode="static",
+           page_tmpl="https://www.kebhana.com/cont/news/news01/index,1,list,{page}.jsp"),
+    Source(G_HN, "하나카드", "https://www.hanacard.co.kr/OPP37000000D.web?schID=pcd&mID=OPP37000000D", mode="static", bid_only=True),
+    Source(G_HN, "하나생명", "https://www.hanalife.co.kr/cmn/hanaCommunityTenderNoticeList.do", bid_only=True),
+    Source(G_HN, "하나손해보험", "https://www.hanainsure.co.kr/w/company/bid/bidList", bid_only=True),
+    # ---- 우리금융그룹 ----
+    Source(G_WR, "우리금융지주", "https://www.woorifg.com/kor/pr/announcement/list.do"),
+    Source(G_WR, "우리은행", "https://spot.wooribank.com/pot/Dream?withyou=BPPBC0038"),
+    Source(G_WR, "우리은행 IT전자입찰", "https://epro.wooribank.com/index_ict.jsp", mode="selenium", bid_only=True),
+    Source(G_WR, "우리카드", "https://m.wooricard.com/dcmw/yh1/cct/cct02/anc/M1CCT202S04.do", mode="selenium"),
+    Source(G_WR, "우리금융캐피탈", "https://www.woorifcapital.com/intro/tndr/list.do", mode="selenium", bid_only=True),
+    Source(G_WR, "우리투자증권", "https://www.wooriib.com/ir/ir/announceList.do", mode="selenium"),
+    # ---- NH농협금융 ----
+    Source(G_NH, "농협정보시스템", "https://www.nonghyupit.com/nonghyupit/4485/subview.do", bid_only=True),
+    Source(G_NH, "NH농협생명", "https://www.nhlife.co.kr/ho/ci/HOCI0008M00.nhl"),
+    Source(G_NH, "NH농협캐피탈",
+           "https://www.nhcapital.co.kr/customer/customer/customerManageposts/selectManagepostsNoticeList.nh"),
+    # ---- IBK ----
+    Source(G_IBK, "IBK시스템(전자구매 메인)", "https://epro.ibksystem.co.kr/spLogin.do", mode="static", bid_only=True,
+           fallback_for="IBK기업은행"),
+    Source(G_IBK, "IBK시스템(홈페이지)", "https://www.ibksystem.co.kr/board?brdId=BRD002", mode="static", bid_only=True,
+           page_tmpl="https://www.ibksystem.co.kr/board?brdId=BRD002&page={page}", fallback_for="IBK기업은행"),
+    Source(G_IBK, "IBK서비스", "https://www.ibkservice.co.kr/m/community/bid", mode="static", bid_only=True,
+           page_tmpl="https://www.ibkservice.co.kr/m/community/bid?page={page}"),
+    # ---- JB금융그룹 ----
+    Source(G_JB, "JB금융그룹", "https://www.jbfg.com/ko/prcenter/notice/bidding.do", bid_only=True),
+    Source(G_JB, "광주은행", "https://www.kjbank.com/ib20/mnu/BHPBKIF000000"),
+    # ---- BNK금융그룹 ----
+    Source(G_BNK, "BNK시스템", "https://www.bnksys.co.kr/web/ancm/bidInfoList.do", bid_only=True),
+    Source(G_BNK, "BNK부산은행", "https://www.busanbank.co.kr/ib20/mnu/BHPBKI392002003"),
+    Source(G_BNK, "BNK경남은행", "https://www.knbank.co.kr/ib20/mnu/BHPBKI020100000"),
+    Source(G_BNK, "BNK투자증권", "https://www.bnkfn.co.kr/aboutus/disclosure.jspx"),
+    # ---- iM금융그룹 ----
+    Source(G_IM, "iM증권", "https://www.imfnsec.com/research/bussiness_indust/re0203.jsp?bid=C_A010", bid_only=True),
+    Source(G_IM, "iM라이프", "https://www.imlifeins.co.kr/BD/BD_B010.do", bid_only=True),
+    # ---- KDB ----
+    Source(G_KDB, "KDB산업은행", "https://www.kdb.co.kr/CHHMMA00N00.act?_mnuId=IHIHIH0001", mode="selenium"),
+]
+
+# 기존 6개 전용 수집기 (출력 순서 유지용: 그룹 → 기관명 → 함수)
+LEGACY = [
+    (G_KB, "KB국민은행", scrape_kb),
+    (G_SH, "신한금융그룹", scrape_shinhan),
+    (G_HN, "하나금융TI", scrape_hana),
+    (G_WR, "우리에프아이에스", scrape_woori),
+    (G_NH, "농협", scrape_nh),
+    (G_IBK, "IBK기업은행", scrape_ibk),
+]
+GROUP_ORDER = [G_KB, G_SH, G_HN, G_WR, G_NH, G_IBK, G_JB, G_BNK, G_IM, G_KDB]
+GROUP_COLORS = {G_KB: "#ffbc00", G_SH: "#0046ff", G_HN: "#008485", G_WR: "#0072bc", G_NH: "#009341",
+                G_IBK: "#0056a6", G_JB: "#14397f", G_BNK: "#d0211c", G_IM: "#00c4a8", G_KDB: "#1b4fa0"}
+
+
+def _parse_date(text: str) -> Tuple[Optional[datetime], str]:
+    """행 텍스트에서 등록일 추정: 4자리 연도 날짜 중 가장 이른 값(접수기간 '시작~종료' 대응), 없으면 YY.MM.DD"""
+    cands = []
+    for y, m, d in DATE4_RE.findall(text):
+        try: cands.append(datetime(int(y), int(m), int(d)))
+        except ValueError: pass
+    if not cands:
+        for y, m, d in DATE2_RE.findall(text):
+            try: cands.append(datetime(2000 + int(y), int(m), int(d)))
+            except ValueError: pass
+    if not cands:
+        return None, ""
+    dt = min(cands)
+    return dt, dt.strftime("%Y.%m.%d")
+
+
+def _clean_title(text: str) -> str:
+    text = DATE4_RE.sub(" ", text)
+    text = DATE2_RE.sub(" ", text)
+    text = NOISE_RE.sub(" ", text)
+    text = re.sub(r"\s+", " ", text).strip(" -|·ㆍ:\t")
+    return re.sub(r"^\d{1,6}[.\s]+(?=\S)", "", text).strip()[:200]
+
+
+def _row_title_url(row, base_url: str) -> Tuple[str, str]:
+    best_t, best_h = "", ""
+    for a in row.find_all("a"):
+        sub = a.find(class_=re.compile(r"tit|subject|sbj", re.I))
+        t = _clean_title((sub or a).get_text(" ", strip=True))
+        if len(t) > len(best_t):
+            best_t, best_h = t, (a.get("href") or "").strip()
+    if len(best_t) < 6:   # 링크가 없거나(#none/JS) 제목이 링크 밖에 있는 구조
+        for el in row.find_all(["td", "th", "dd", "dt", "strong", "p", "span", "div"]):
+            if el.find(["td", "div", "p", "dd"]):
+                continue
+            t = _clean_title(el.get_text(" ", strip=True))
+            if len(t) > len(best_t):
+                best_t = t
+    url = base_url
+    if best_h and not best_h.lower().startswith(("javascript", "#")):
+        url = urljoin(base_url, best_h)
+    return best_t, url
+
+
+def parse_generic(html_text: str, base_url: str) -> List[Tuple[Optional[datetime], str, str, str]]:
+    """게시판 구조(table/ul/div)에 무관하게 '날짜 + 제목' 행을 추출 → (dt, date_str, title, url)"""
+    soup = BeautifulSoup(html_text, "html.parser")
+    for t in soup(["script", "style", "noscript", "select", "option"]):
+        t.decompose()
+    rows, seen_ids, seen_keys = [], set(), set()
+    for node in soup.find_all(string=lambda s: bool(s) and bool(DATE4_RE.search(s) or DATE2_RE.search(s))):
+        el, row = node.parent, None
+        for _ in range(6):
+            if el is None or el.name in ("body", "html", "[document]"):
+                break
+            if el.name in ROW_TAGS:
+                row = el; break
+            el = el.parent
+        if row is None:   # div 기반 목록: 날짜 외 텍스트가 충분히 붙는 가장 가까운 조상
+            el = node.parent
+            for _ in range(4):
+                if el is None or el.name in ("body", "html", "[document]"):
+                    break
+                if len(_clean_title(el.get_text(" ", strip=True))) >= 6:
+                    row = el; break
+                el = el.parent
+        if row is None or id(row) in seen_ids:
+            continue
+        seen_ids.add(id(row))
+        text = row.get_text(" ", strip=True)
+        if len(text) > 1500:      # 목록 행이 아니라 본문/컨테이너
+            continue
+        dt, date_str = _parse_date(text)
+        title, url = _row_title_url(row, base_url)
+        if dt is None or len(title) < 5 or dt > datetime.now() + timedelta(days=370):
+            continue
+        key = (date_str, title)
+        if key in seen_keys:
+            continue
+        seen_keys.add(key)
+        rows.append((dt, date_str, title, url))
+    return rows
+
+
+def _http_get(session: requests.Session, url: str, insecure: bool) -> str:
+    last = None
+    for attempt in range(3):
+        try:
+            r = session.get(url, timeout=15, verify=not insecure)
+            r.raise_for_status()
+            if not r.encoding or r.encoding.lower() in ("iso-8859-1", "ascii"):
+                r.encoding = r.apparent_encoding or "utf-8"
+            return r.text
+        except Exception as e:
+            last = e
+            time.sleep(1.5 * (attempt + 1))
+    raise last
+
+
+def _to_notices(src: Source, rows, cutoff: datetime) -> List[UnifiedNotice]:
+    out = []
+    for dt, date_str, title, url in rows:
+        if dt < cutoff:
+            continue
+        if not src.bid_only and (not BID_RE.search(title) or BID_EXCLUDE_RE.search(title)):
+            continue
+        out.append(UnifiedNotice(bank=src.name, date_str=date_str, title=title, url=url, is_new=check_is_new(dt)))
+    out.sort(key=lambda n: n.date_str, reverse=True)
+    return out
+
+
+def collect_static(src: Source, days: int, insecure: bool) -> Tuple[List[UnifiedNotice], int]:
+    """requests 기반 수집 → (공고목록, 파싱된 원시 행 수)"""
+    cutoff = (datetime.now() - timedelta(days=days)).replace(hour=0, minute=0, second=0, microsecond=0)
+    session = requests.Session()
+    session.headers.update({"User-Agent": UA, "Accept-Language": "ko-KR,ko;q=0.9", "Referer": src.url})
+    all_rows, seen, page = [], set(), 1
+    while page <= src.max_pages:
+        url = src.url if page == 1 else src.page_tmpl.format(page=page)
+        rows = parse_generic(_http_get(session, url, insecure), url)
+        fresh = [r for r in rows if (r[1], r[2]) not in seen]
+        if not fresh:
+            break
+        seen.update((r[1], r[2]) for r in fresh)
+        all_rows.extend(fresh)
+        if not src.page_tmpl or min(r[0] for r in fresh) < cutoff:
+            break
+        page += 1
+    return _to_notices(src, all_rows, cutoff), len(all_rows)
+
+
+_DRIVER_LOCK = threading.Lock()
+_DRIVER_PATH = {"path": None, "tried": False}
+
+
+def _new_driver():
+    options = Options()
+    if not os.environ.get("FSI_HEADED"):
+        options.add_argument("--headless=new")
+    options.add_argument("--no-sandbox")
+    options.add_argument("--disable-dev-shm-usage")
+    options.add_argument("--disable-gpu")
+    options.add_argument("--disable-popup-blocking")
+    options.add_argument("--window-size=1400,2400")
+    options.add_argument("--lang=ko-KR")
+    options.add_argument("--disable-blink-features=AutomationControlled")
+    options.add_argument("--ignore-certificate-errors")
+    options.add_argument(f"user-agent={UA}")
+    options.add_experimental_option("excludeSwitches", ["enable-automation"])
+    options.page_load_strategy = "eager"
+    if os.environ.get("CHROME_BINARY"):           # Chrome 실행 파일 직접 지정 (선택)
+        options.binary_location = os.environ["CHROME_BINARY"]
+    with _DRIVER_LOCK:                       # 드라이버 탐색은 1회만 (스레드 경합 방지)
+        if not _DRIVER_PATH["tried"]:
+            _DRIVER_PATH["tried"] = True
+            env_path = os.environ.get("CHROMEDRIVER")      # 1) 직접 지정 (폐쇄망/버전 고정용)
+            if env_path and os.path.exists(env_path):
+                _DRIVER_PATH["path"] = env_path
+            else:
+                try:                                       # 2) webdriver-manager 자동 다운로드
+                    _DRIVER_PATH["path"] = ChromeDriverManager().install()
+                except Exception as e:
+                    import shutil
+                    _DRIVER_PATH["path"] = shutil.which("chromedriver")   # 3) PATH의 chromedriver
+                    logging.warning(f"webdriver-manager 실패({type(e).__name__}) → "
+                                    f"{_DRIVER_PATH['path'] or 'Selenium Manager'} 사용")
+    if _DRIVER_PATH["path"]:
+        driver = webdriver.Chrome(service=Service(_DRIVER_PATH["path"]), options=options)
+    else:
+        driver = webdriver.Chrome(options=options)             # 4) Selenium Manager
+    driver.set_page_load_timeout(45)
+    try:
+        driver.execute_cdp_cmd("Page.addScriptToEvaluateOnNewDocument", {"source":
+            "Object.defineProperty(navigator,'webdriver',{get:()=>undefined});"
+            "Object.defineProperty(navigator,'languages',{get:()=>['ko-KR','ko','en-US']});"
+            "window.alert=function(){};window.confirm=function(){return true};"})
+    except Exception:
+        pass
+    return driver
+
+
+MENU_HINTS = ["입찰공고", "입찰정보", "입찰안내", "입찰/제안", "구매공고", "사업공고", "제안공고", "입찰", "공고", "공지사항"]
+DEBUG = {"dir": ""}
+
+
+def _parse_all_frames(driver, base_url: str, depth: int = 0):
+    """현재 문서 + (i)frame 내부(2단계까지)에서 행을 모아 가장 많이 잡힌 쪽을 사용"""
+    best = []
+    try:
+        best = parse_generic(driver.page_source, base_url)
+    except Exception:
+        pass
+    if depth >= 2:
+        return best
+    try:
+        n = len(driver.find_elements(By.CSS_SELECTOR, "iframe, frame"))
+    except Exception:
+        n = 0
+    for i in range(min(n, 8)):
+        try:
+            frames = driver.find_elements(By.CSS_SELECTOR, "iframe, frame")
+            driver.switch_to.frame(frames[i])
+            rows = _parse_all_frames(driver, base_url, depth + 1)
+            if len(rows) > len(best):
+                best = rows
+        except Exception:
+            pass
+        finally:
+            try: driver.switch_to.parent_frame()
+            except Exception: pass
+    return best
+
+
+def _rendered_rows(driver, base_url: str, tries: int = 8):
+    """목록이 그려질 때까지 최대 ~12초 대기(스크롤로 지연 로딩 유도)"""
+    rows = []
+    for i in range(tries):
+        time.sleep(1.5)
+        try:
+            driver.execute_script("window.scrollTo(0, document.body ? document.body.scrollHeight : 0);")
+        except Exception:
+            pass
+        rows = _parse_all_frames(driver, base_url)
+        if rows:
+            return rows
+    return rows
+
+
+def _click_menu_hint(driver) -> bool:
+    """목록이 바로 안 보이는 포털(로그인 메인 등): '입찰공고' 계열 메뉴/탭/더보기를 눌러 목록 화면으로 이동"""
+    for word in MENU_HINTS:
+        # 실제 클릭 핸들러가 걸린 요소(a/button) 우선, 그다음 탭 역할의 span/li
+        xpaths = [f"//a[normalize-space(.)='{word}']", f"//button[normalize-space(.)='{word}']",
+                  f"//a[contains(normalize-space(.),'{word}') and string-length(normalize-space(.))<=12]",
+                  f"//span[normalize-space(.)='{word}']", f"//li[normalize-space(.)='{word}']",
+                  f"//*[@role='tab' or @role='button' or @onclick][normalize-space(.)='{word}']"]
+        for xp in xpaths:
+            try:
+                els = driver.find_elements(By.XPATH, xp)
+            except Exception:
+                continue
+            for el in els[:3]:
+                try:
+                    before = set(driver.window_handles)
+                    try:
+                        el.click()                       # 실제 사용자 클릭(이벤트 버블링 포함)
+                    except Exception:
+                        driver.execute_script("arguments[0].click();", el)
+                    time.sleep(2)
+                    new = [h for h in driver.window_handles if h not in before]
+                    if new:
+                        driver.switch_to.window(new[-1])
+                    return True
+                except Exception:
+                    continue
+    return False
+
+
+def _dump_debug(driver, src: Source):
+    """수집 0행 소스의 실제 화면/HTML 저장 → 사이트별 원인 진단용"""
+    if not DEBUG["dir"]:
+        return
+    try:
+        os.makedirs(DEBUG["dir"], exist_ok=True)
+        safe = re.sub(r"[^0-9A-Za-z가-힣]+", "_", src.name)
+        with open(os.path.join(DEBUG["dir"], f"{safe}.html"), "w", encoding="utf-8") as f:
+            f.write(f"<!-- {driver.current_url} | {driver.title} -->\n" + driver.page_source)
+        driver.save_screenshot(os.path.join(DEBUG["dir"], f"{safe}.png"))
+    except Exception:
+        pass
+
+
+def _goto_next_page(driver, src: Source, page: int) -> bool:
+    """다음 페이지 이동: URL 템플릿 → 페이지 번호 링크 → '더보기' 버튼 순"""
+    if src.page_tmpl:
+        driver.get(src.page_tmpl.format(page=page))
+        return True
+    xpaths = [f"//a[normalize-space(.)='{page}']", f"//button[normalize-space(.)='{page}']",
+              "//button[contains(normalize-space(.),'더보기')]", "//a[contains(normalize-space(.),'더보기')]"]
+    for xp in xpaths:
+        for el in driver.find_elements(By.XPATH, xp)[-2:][::-1]:
+            try:
+                if not el.is_displayed():
+                    continue
+                driver.execute_script("arguments[0].scrollIntoView({block:'center'});", el)
+                driver.execute_script("arguments[0].click();", el)
+                return True
+            except Exception:
+                continue
+    return False
+
+
+def collect_selenium(driver, src: Source, days: int) -> Tuple[List[UnifiedNotice], int]:
+    """Chrome으로 실제 페이지를 열어 렌더링 완료 후 수집 (기본 엔진)"""
+    cutoff = (datetime.now() - timedelta(days=days)).replace(hour=0, minute=0, second=0, microsecond=0)
+    try:
+        driver.get(src.url)
+    except Exception as e:                    # 로드 지연 사이트: 타임아웃이어도 그려진 만큼은 파싱
+        if "timeout" not in type(e).__name__.lower() and "timeout" not in str(e).lower():
+            raise
+    try:
+        alert = driver.switch_to.alert; alert.accept()
+    except Exception:
+        pass
+    try:
+        WebDriverWait(driver, 20).until(lambda d: d.execute_script("return document.readyState") in ("interactive", "complete"))
+    except Exception:
+        pass
+    all_rows, seen, page = [], set(), 1
+    while page <= src.max_pages:
+        rows = _rendered_rows(driver, src.url)
+        if not rows and page == 1:            # 목록이 안 보이면 메뉴를 눌러 들어가 본다(최대 2회)
+            for _ in range(2):
+                if not _click_menu_hint(driver):
+                    break
+                rows = _rendered_rows(driver, src.url, tries=4)
+                if rows:
+                    break
+            if not rows:
+                _dump_debug(driver, src)
+        fresh = [r for r in rows if (r[1], r[2]) not in seen]
+        if not fresh:
+            break
+        seen.update((r[1], r[2]) for r in fresh)
+        all_rows.extend(fresh)
+        if min(r[0] for r in fresh) < cutoff:     # 기간 밖 공고가 보이면 이후 페이지 불필요
+            break
+        page += 1
+        if not _goto_next_page(driver, src, page):
+            break
+    try:
+        handles = driver.window_handles
+        for h in handles[1:]:
+            driver.switch_to.window(h); driver.close()
+        driver.switch_to.window(handles[0])
+    except Exception:
+        pass
+    return _to_notices(src, all_rows, cutoff), len(all_rows)
+
+
+def run_selenium_queue(jobs: List[Source], days: int, workers: int, results: dict, status: dict,
+                       static_fallback: bool = True, insecure: bool = False):
+    """Selenium 대상은 워커당 Chrome 1개를 재사용하며 순차 처리"""
+    if not jobs:
+        return
+    if not HAS_SELENIUM:
+        logging.warning("Selenium 미설치 → requests 방식으로 대체 수집 (pip install selenium webdriver-manager 권장)")
+        for s in jobs:
+            try:
+                items, raw = collect_static(s, days, insecure)
+                results[s.name] = items
+                status[s.name] = f"static(Selenium 미설치): 행 {raw} → 공고 {len(items)}"
+            except Exception as e:
+                results[s.name] = []
+                status[s.name] = f"실패(static, Selenium 미설치): {type(e).__name__}"
+        return
+    q: "queue.Queue[Source]" = queue.Queue()
+    for s in jobs:
+        q.put(s)
+
+    def worker():
+        driver = None
+        try:
+            try:
+                driver = _new_driver()
+            except Exception as e1:               # 1회 재시도 (동시 기동 경합/일시 오류)
+                logging.warning(f"Chrome 기동 재시도: {type(e1).__name__}: {str(e1)[:150]}")
+                time.sleep(3)
+                driver = _new_driver()
+            while True:
+                try:
+                    s = q.get_nowait()
+                except queue.Empty:
+                    return
+                items, raw, note = [], 0, ""
+                try:
+                    items, raw = collect_selenium(driver, s, days)
+                    note = "selenium"
+                except Exception as e:
+                    note = f"selenium 실패({type(e).__name__})"
+                    try:                          # 세션이 죽었으면 Chrome 재기동
+                        driver.title
+                    except Exception:
+                        try: driver.quit()
+                        except Exception: pass
+                        driver = _new_driver()
+                if raw == 0 and static_fallback:  # 렌더링에서 못 읽으면 requests로 한 번 더
+                    try:
+                        items, raw = collect_static(s, days, insecure)
+                        note += " → static 재시도"
+                    except Exception as e:
+                        note += f" → static 실패({type(e).__name__})"
+                results[s.name] = items
+                if raw:
+                    status[s.name] = f"{note}: 행 {raw} → 공고 {len(items)}"
+                elif "실패" in note:
+                    status[s.name] = f"실패: {note}"
+                else:
+                    status[s.name] = f"{note}: 목록 행을 찾지 못함"
+                logging.info(f"[{s.name}] 완료 ({len(items)}건) - {note}")
+        except Exception as e:
+            logging.error(f"Selenium 드라이버 기동 실패(→ requests로 대체 수집): {str(e)[:300]}")
+        finally:
+            if driver:
+                driver.quit()
+            while True:   # 드라이버 기동 실패 시 남은 작업 상태 기록
+                try:
+                    s = q.get_nowait()
+                except queue.Empty:
+                    break
+                try:
+                    items, raw = collect_static(s, days, insecure)
+                    results[s.name] = items
+                    status[s.name] = (f"static(Chrome 기동 실패): 행 {raw} → 공고 {len(items)}" if raw
+                                      else "실패: Chrome 기동 실패 + static 목록 없음")
+                except Exception as e2:
+                    results[s.name] = []
+                    status[s.name] = f"실패: Chrome 기동 실패 + static {type(e2).__name__}"
+
+    threads = [threading.Thread(target=worker, daemon=True) for _ in range(max(1, min(workers, len(jobs))))]
+    for t in threads: t.start()
+    for t in threads: t.join()
+
+
+# ==========================================
+# 2. HTML 생성 및 구글 SMTP 발송 (출력 포맷 기존과 동일)
+# ==========================================
+def build_html_content(data_dict: Dict[str, List[UnifiedNotice]], days: int, colors: Dict[str, str],
+                       failed: Dict[str, str] = None) -> str:
+    current_time = datetime.now().strftime("%Y-%m-%d %H:%M")
+    failed = failed or {}
+    html = f"""
+    <div style="font-family: 'Malgun Gothic', '맑은 고딕', sans-serif; font-size: 13px; color: #333; max-width: 850px; margin: 0 auto;">
+        <h2 style="color: #1a1a1a; border-bottom: 3px solid #2c3e50; padding-bottom: 10px; margin-bottom: 5px;">금융권 입찰공고 수집 결과</h2>
+        <p style="font-size: 12px; color: #888; margin-bottom: 20px;">기준: 최근 {days}일 이내 | 수집일시: {current_time}</p>
+        
+        <table style="width: 100%; border-collapse: collapse; text-align: left; border-top: 2px solid #333;">
+            <thead>
+                <tr style="background-color: #f8f9fa; border-bottom: 1px solid #ddd;">
+                    <th style="padding: 12px 10px; width: 18%;">기관</th>
+                    <th style="padding: 12px 10px; width: 15%;">등록일</th>
+                    <th style="padding: 12px 10px; width: 67%;">공고명</th>
+                </tr>
+            </thead>
+            <tbody>
+    """
+
+    for bank, items in data_dict.items():
+        color = colors.get(bank, "#333")
+
+        if not items:
+            msg = f"수집 실패 — 원문 확인 필요" if bank in failed else f"최근 {days}일 내 등록된 공고가 없습니다."
+            html += f"""
+            <tr style="border-bottom: 1px solid #eee;">
+                <td style="padding: 12px 10px; color: {color}; font-weight: bold;">{_html.escape(bank)}</td>
+                <td colspan="2" style="padding: 12px 10px; color: #999; text-align: center;">{msg}</td>
+            </tr>
+            """
+            continue
+
+        for idx, item in enumerate(items):
+            bank_display = f'<span style="color: {color}; font-weight: bold;">{_html.escape(bank)}</span>' if idx == 0 else ""
+            new_tag = '<span style="color: #d9534f; font-weight: bold; margin-right: 4px;">[NEW]</span>' if item.is_new else ""
+
+            html += f"""
+            <tr style="border-bottom: 1px solid #eee;">
+                <td style="padding: 12px 10px; vertical-align: top;">{bank_display}</td>
+                <td style="padding: 12px 10px; color: #555; vertical-align: top;">{_html.escape(item.date_str)}</td>
+                <td style="padding: 12px 10px; vertical-align: top;">
+                    {new_tag}<a href="{_html.escape(item.url, quote=True)}" target="_blank" style="color: #212529; font-weight: bold; text-decoration: none; font-size: 14px;">{_html.escape(item.title)}</a>
+                </td>
+            </tr>
+            """
+
+    html += """
+            </tbody>
+        </table>
+    </div>
+    """
+    return html
+
+
+def send_gmail(html_content: str, sender_email: str, app_password: str, receiver_arg: str, subject: str):
+    logging.info("구글 SMTP 연결 및 메일 발송 시도 중...")
+    try:
+        receivers = [r.strip() for r in receiver_arg.split(",") if r.strip()]
+
+        msg = MIMEMultipart("alternative")
+        msg["Subject"] = subject
+        msg["From"] = sender_email
+        msg["To"] = ", ".join(receivers)
+
+        msg.attach(MIMEText(html_content, "html", "utf-8"))
+
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
+            server.login(sender_email, app_password)
+            server.sendmail(sender_email, receivers, msg.as_string())
+
+        logging.info(f"이메일 발송 성공: {', '.join(receivers)}")
+    except Exception as e:
+        logging.error(f"이메일 발송 실패: {e}")
+
+
+# ==========================================
+# 3. 메인 실행부
+# ==========================================
+def main():
+    parser = argparse.ArgumentParser(description="금융그룹·전 계열사 입찰공고 수집 및 구글 메일 발송기")
+    parser.add_argument("--days", type=int, default=7, help="최근 N일치 (기본값: 7일)")
+    parser.add_argument("--html", type=str, default="fsi_report.html", help="저장할 HTML 경로")
+    parser.add_argument("--csv", type=str, default="fsi_report.csv", help="저장할 CSV 경로")
+
+    parser.add_argument("--send-email", action="store_true", help="이메일 발송 실행 여부")
+    parser.add_argument("--sender", type=str, help="구글 메일 주소")
+    parser.add_argument("--password", type=str, default=os.environ.get("FSI_SMTP_PASSWORD"),
+                        help="구글 16자리 앱 비밀번호 (환경변수 FSI_SMTP_PASSWORD 로도 지정 가능)")
+    parser.add_argument("--receiver", type=str, help="수신자 메일 주소 (2개 이상일 경우 콤마로 구분)")
+
+    parser.add_argument("--only", type=str, default="", help="그룹/기관명 부분일치 필터 (콤마 구분, 예: KB,하나)")
+    parser.add_argument("--workers", type=int, default=12, help="정적 수집 동시 실행 수")
+    parser.add_argument("--engine", choices=["selenium", "auto", "static"], default="selenium",
+                        help="selenium(기본): 전 소스를 Chrome으로 렌더링 수집 / auto: requests 우선, 실패 시 Selenium / static: requests만")
+    parser.add_argument("--selenium-workers", type=int, default=4, help="Selenium(Chrome) 동시 실행 수")
+    parser.add_argument("--no-selenium", action="store_true", help="--engine static 과 동일")
+    parser.add_argument("--headed", action="store_true", help="Chrome 창을 띄워 실행(헤드리스 차단 사이트 대응)")
+    parser.add_argument("--debug-dir", type=str, default="fsi_debug",
+                        help="목록을 못 읽은 소스의 화면(PNG)·HTML 저장 폴더 (빈 문자열이면 저장 안 함)")
+    parser.add_argument("--insecure", action="store_true", help="TLS 인증서 검증 생략(인증서 체인 오류 사이트용)")
+    parser.add_argument("--hide-empty", action="store_true", help="공고 0건 기관 행을 리포트에서 제외")
+    parser.add_argument("--status", type=str, default="fsi_status.csv", help="기관별 수집 상태 진단 CSV 경로")
+
+    args = parser.parse_args()
+    if args.insecure:
+        requests.packages.urllib3.disable_warnings()
+
+    if args.headed:
+        os.environ["FSI_HEADED"] = "1"
+    DEBUG["dir"] = args.debug_dir
+    if args.no_selenium:
+        args.engine = "static"
+    args.no_selenium = args.engine == "static"
+    only = [k.strip() for k in args.only.split(",") if k.strip()]
+    def wanted(group, name):
+        return not only or any(k in group or k in name for k in only)
+
+    logging.info(f"수집 시작 (최근 {args.days}일 기준)")
+    start_time = time.time()
+
+    all_data: Dict[str, List[UnifiedNotice]] = {}
+    status: Dict[str, str] = {}
+    legacy = [(g, n, f) for g, n, f in LEGACY if wanted(g, n)]
+    sources = [s for s in SOURCES if wanted(s.group, s.name) or (s.fallback_for and wanted(s.group, s.fallback_for))]
+    primary = [s for s in sources if not s.fallback_for]
+    fallbacks = [s for s in sources if s.fallback_for]
+    selenium_jobs: List[Source] = []
+
+    def run_source(src: Source):
+        items, raw = collect_static(src, args.days, args.insecure)
+        return items, raw
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as executor:
+        futures = {}
+        for g, n, f in legacy:
+            futures[executor.submit(f, args.days)] = ("legacy", n)
+        for s in primary:
+            if args.engine == "selenium" or (s.mode == "selenium" and args.engine == "auto"):
+                selenium_jobs.append(s)
+            else:
+                futures[executor.submit(run_source, s)] = ("src", s)
+
+        for future in concurrent.futures.as_completed(futures):
+            kind, ref = futures[future]
+            if kind == "legacy":
+                try:
+                    all_data[ref] = future.result() or []
+                    status[ref] = f"전용 수집기: 공고 {len(all_data[ref])}"
+                except Exception as e:
+                    logging.error(f"[{ref}] 치명적 오류 발생: {e}")
+                    all_data[ref] = []
+                    status[ref] = f"실패: {type(e).__name__}"
+                continue
+            src = ref
+            try:
+                items, raw = future.result()
+                if raw == 0 and src.mode == "auto" and args.engine == "auto":
+                    selenium_jobs.append(src)          # 정적 HTML에 목록이 없음 → JS 렌더링 재시도
+                    status[src.name] = "static: 목록 없음 → Selenium 재시도"
+                else:
+                    all_data[src.name] = items
+                    status[src.name] = f"static: 행 {raw} → 공고 {len(items)}" if raw else "static: 목록 행을 찾지 못함"
+                    logging.info(f"[{src.name}] 완료 ({len(items)}건)")
+            except Exception as e:
+                if src.mode == "auto" and args.engine == "auto":
+                    selenium_jobs.append(src)
+                    status[src.name] = f"static 실패({type(e).__name__}) → Selenium 재시도"
+                else:
+                    all_data[src.name] = []
+                    status[src.name] = f"실패(static): {type(e).__name__}: {str(e)[:120]}"
+                    logging.warning(f"[{src.name}] 수집 실패: {type(e).__name__}")
+
+    run_selenium_queue(selenium_jobs, args.days, args.selenium_workers, all_data, status,
+                       static_fallback=True, insecure=args.insecure)
+
+    # 전용 수집기가 0건일 때만 대체 소스 사용 (예: IBK시스템 전자구매 → IBK시스템 홈페이지 게시판)
+    for fb in fallbacks:
+        if all_data.get(fb.fallback_for):
+            continue
+        try:
+            items, raw = collect_static(fb, args.days, args.insecure)
+            for it in items:
+                it.bank = fb.fallback_for
+            if items:
+                all_data[fb.fallback_for] = items
+                status[fb.fallback_for] = f"대체소스({fb.name}): 행 {raw} → 공고 {len(items)}"
+        except Exception as e:
+            logging.warning(f"[{fb.name}] 대체 수집 실패: {type(e).__name__}")
+
+    # 출력 순서: 그룹 순 → (기존 전용 수집기 → 레지스트리 순)
+    ordered_names, colors = [], {}
+    legacy_colors = {"KB국민은행": "#ffbc00", "하나금융TI": "#008485", "IBK기업은행": "#0056a6",
+                     "농협": "#009341", "우리에프아이에스": "#0072bc", "신한금융그룹": "#0046ff"}
+    for g in GROUP_ORDER:
+        for lg, n, _ in legacy:
+            if lg == g:
+                ordered_names.append(n); colors[n] = legacy_colors.get(n, GROUP_COLORS[g])
+        for s in primary:
+            if s.group == g:
+                ordered_names.append(s.name); colors[s.name] = GROUP_COLORS[g]
+
+    failed = {n: st for n, st in status.items() if st.startswith("실패") or "찾지 못함" in st}
+    ordered_data = {n: all_data.get(n, []) for n in ordered_names}
+    if args.hide_empty:
+        ordered_data = {n: v for n, v in ordered_data.items() if v or n in failed}
+
+    html_content = build_html_content(ordered_data, args.days, colors, failed)
+
+    with open(args.html, "w", encoding="utf-8") as f:
+        f.write(html_content)
+    logging.info(f"HTML 저장 완료: {args.html}")
+
+    with open(args.csv, "w", newline="", encoding="utf-8-sig") as f:
+        writer = csv.writer(f)
+        writer.writerow(["기관명", "등록일", "NEW여부", "공고명", "URL"])
+        for items in ordered_data.values():
+            for item in items:
+                writer.writerow([item.bank, item.date_str, "NEW" if item.is_new else "", item.title, item.url])
+    logging.info(f"CSV 저장 완료: {args.csv}")
+
+    if args.status:
+        url_of = {s.name: s.url for s in SOURCES}
+        with open(args.status, "w", newline="", encoding="utf-8-sig") as f:
+            writer = csv.writer(f)
+            writer.writerow(["기관명", "수집상태", "목록URL"])
+            for n in ordered_names:
+                writer.writerow([n, status.get(n, "미실행"), url_of.get(n, "")])
+        logging.info(f"상태 진단 저장 완료: {args.status} (실패/미검출 {len(failed)}곳)")
+
+    total_count = sum(len(v) for v in ordered_data.values())
+    elapsed = round(time.time() - start_time, 2)
+    logging.info(f"수집 완료: {len(ordered_names)}개 기관, 총 {total_count}건 (소요시간: {elapsed}초)")
+
+    if args.send_email:
+        if not (args.sender and args.password and args.receiver):
+            logging.error("이메일 발송 실패: --sender, --password, --receiver 옵션을 지정해야 합니다.")
+        else:
+            today_str = datetime.now().strftime("%Y-%m-%d")
+            subject = f"[금융권 입찰공고] {today_str} 수집 리포트 (총 {total_count}건)"
+            send_gmail(html_content, args.sender, args.password, args.receiver, subject)
+
+if __name__ == "__main__":
+    main()
