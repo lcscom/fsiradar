@@ -1530,6 +1530,8 @@ TAG_RULES = [("취소", re.compile(r"취소\s*공고|입찰\s*취소")),
              ("사전규격", re.compile(r"사전\s*규격"))]
 TAG_STYLE = {"취소": "#8a8f98", "재공고": "#8a5a00", "긴급": "#c0271d"}
 _FONT = "font-family:'Malgun Gothic','맑은 고딕','Apple SD Gothic Neo',sans-serif"
+MAJOR_DEFAULT = ",".join([G_KB, G_SH, G_HN, G_WR, G_NH, G_IBK])     # 위쪽에 그룹별로 보여줄 곳. 나머지는 아래 한 묶음
+OTHER_LABEL = "그 외 금융사·유관기관"
 MAIL_LIMIT = 95_000      # Gmail은 본문이 약 102KB를 넘으면 뒤를 잘라 '전체 보기' 링크로 바꾼다
 
 
@@ -1609,7 +1611,7 @@ def _heading(text: str, note: str = "") -> str:
             f'border-bottom:2px solid #111827">{text}{n}</h2>')
 
 
-def _bid_rows(items: List[UnifiedNotice], focus) -> str:
+def _bid_rows(items: List[UnifiedNotice], focus, who: str = "", mark_new: bool = False) -> str:
     out = []
     for it in items:
         t, tags = tidy_title(it.title)
@@ -1620,8 +1622,11 @@ def _bid_rows(items: List[UnifiedNotice], focus) -> str:
         elif hit:
             style += ";font-weight:bold"
         tag_html = "".join(f' <span style="font-size:12px;color:{TAG_STYLE.get(x, "#4b5563")};white-space:nowrap">[{x}]</span>' for x in tags)
+        if mark_new and it.is_new:
+            tag_html += ' <span style="font-size:12px;color:#c0271d">[새 공고]</span>'
+        lead = f'<div style="font-size:12px;color:#6b7280">{_html.escape(who)}</div>' if who else ""
         out.append(f'<tr valign="top"><td width="44" style="padding:6px 8px 6px 0;font-size:13px;color:#6b7280">{_md(it.date_str)}</td>'
-                   f'<td style="padding:6px 0">'
+                   f'<td style="padding:6px 0">{lead}'
                    f'<a href="{_html.escape(it.url, quote=True)}" target="_blank" style="{style}">{_html.escape(t)}</a>{tag_html}</td></tr>')
     return "".join(out)
 
@@ -1644,23 +1649,42 @@ def _bid_block(view: Dict[str, List[UnifiedNotice]], group_of, focus, pick) -> s
     return f'<table role="presentation" style="width:100%;border-collapse:collapse;font-size:15px;line-height:1.45">{"".join(html)}</table>' if html else ""
 
 
-def _news_block(news: Dict[str, List[NewsItem]], news_status: Dict[str, str], days: int, group_of: Dict[str, str], cap: int) -> str:
-    rows, last_group = [], None
+def _other_block(view: Dict[str, List[UnifiedNotice]], group_of, focus, major) -> str:
+    """주요 그룹이 아닌 곳은 기관 구분 없이 한 목록으로: 새 공고 먼저, 그다음 최신순. 기관명은 각 줄에 적는다"""
+    items = [(bank, it) for bank, v in view.items() if group_of.get(bank, "기타") not in major for it in v]
+    if not items:
+        return ""
+    items.sort(key=lambda x: (x[1].is_new, re.sub(r"\D", "", x[1].date_str)), reverse=True)
+    rows = "".join(_bid_rows([it], focus, who=bank.replace("(나라장터)", ""), mark_new=True) for bank, it in items)
+    return f'<table role="presentation" style="width:100%;border-collapse:collapse;font-size:15px;line-height:1.45;margin-top:8px">{rows}</table>'
+
+
+def _news_block(news: Dict[str, List[NewsItem]], news_status: Dict[str, str], days: int, group_of: Dict[str, str], cap: int, major) -> str:
+    rows, last_group, others = [], None, []
+
+    def line(n):
+        press = f' <span style="font-size:12px;color:#6b7280">{_html.escape(n.press)}</span>' if n.press else ""
+        return (f'<tr valign="top"><td width="44" style="padding:5px 8px 5px 0;font-size:13px;color:#6b7280">{_md(n.date_str)}</td>'
+                f'<td style="padding:5px 0"><a href="{_html.escape(n.url, quote=True)}" target="_blank" '
+                f'style="color:#111827;text-decoration:none">{_html.escape(n.title)}</a>{press}</td></tr>')
+
     for company, items in news.items():
         items = items[:cap]
         if not items:
             continue
         g = group_of.get(company, "기타")
+        if g not in major:
+            others += items
+            continue
         if g != last_group:
             last_group = g
             rows.append(f'<tr><td colspan="2" style="padding:20px 0 2px;font-size:16px;font-weight:bold;color:#111827">'
                         f'<span style="color:{GROUP_COLORS.get(g, "#555")}">&#9632;</span> {_html.escape(g)}</td></tr>')
         rows.append(f'<tr><td colspan="2" style="padding:10px 0 4px;font-size:13px;color:#374151;border-bottom:1px solid #e5e7eb">{_html.escape(company)}</td></tr>')
-        for n in items:
-            press = f' <span style="font-size:12px;color:#6b7280">{_html.escape(n.press)}</span>' if n.press else ""
-            rows.append(f'<tr valign="top"><td width="44" style="padding:5px 8px 5px 0;font-size:13px;color:#6b7280">{_md(n.date_str)}</td>'
-                        f'<td style="padding:5px 0"><a href="{_html.escape(n.url, quote=True)}" target="_blank" '
-                        f'style="color:#111827;text-decoration:none">{_html.escape(n.title)}</a>{press}</td></tr>')
+        rows += [line(n) for n in items]
+    if others:
+        rows.append(f'<tr><td colspan="2" style="padding:24px 0 6px;font-size:16px;font-weight:bold;color:#111827;border-bottom:1px solid #e5e7eb">{OTHER_LABEL}</td></tr>')
+        rows += [line(n) for n in sorted(others, key=lambda x: x.date_str, reverse=True)]
     bad = [c for c, st in news_status.items() if st.startswith("실패")]
     if not rows and not bad:
         return ""
@@ -1692,15 +1716,23 @@ def trim_news(news: Dict[str, List[NewsItem]], budget: int) -> Dict[str, List[Ne
 
 def build_easy_report(view: Dict[str, List[UnifiedNotice]], days: int, group_of: Dict[str, str], failed: Dict[str, str],
                       url_of: Dict[str, str], focus, news=None, news_status=None, news_days: int = 0,
-                      news_group: Dict[str, str] = None, news_cap: int = 5) -> str:
+                      news_group: Dict[str, str] = None, news_cap: int = 5, major=None) -> str:
     now = datetime.now()
+    major = set(major or MAJOR_DEFAULT.split(","))
+    is_major = lambda b: group_of.get(b, "기타") in major
+    main_view = {b: v for b, v in view.items() if is_major(b)}
+    main_all = [it for v in main_view.values() for it in v]
+    main_new = sum(1 for it in main_all if it.is_new)
     every = [it for v in view.values() for it in v]
     n_new = sum(1 for it in every if it.is_new)
     n_focus = sum(1 for it in every if focus and focus.search(it.title) and "취소" not in tidy_title(it.title)[1])
     counts: Dict[str, int] = {}
     for bank, v in view.items():
         if v:
-            counts[group_of.get(bank, "기타")] = counts.get(group_of.get(bank, "기타"), 0) + len(v)
+            g = group_of.get(bank, "기타") if is_major(bank) else "그 외"
+            counts[g] = counts.get(g, 0) + len(v)
+    if "그 외" in counts:                              # 항상 맨 뒤
+        counts["그 외"] = counts.pop("그 외")
 
     h = [f'<div style="{_FONT};max-width:720px;margin:0 auto;padding:20px 16px 40px;color:#111827">']
     h.append(f'<h1 style="font-size:22px;line-height:1.35;margin:0 0 4px">금융권 입찰공고</h1>'
@@ -1717,12 +1749,17 @@ def build_easy_report(view: Dict[str, List[UnifiedNotice]], days: int, group_of:
     if n_focus:
         h.append('<p style="font-size:13px;color:#6b7280;margin:6px 0 0">굵은 제목은 인프라·보안 관련 공고입니다.</p>')
 
-    h.append(_heading("새 공고", f"{n_new}건"))
-    h.append(_bid_block(view, group_of, focus, lambda it: it.is_new)
+    h.append(_heading("주요 금융그룹 새 공고", f"{main_new}건"))
+    h.append(_bid_block(main_view, group_of, focus, lambda it: it.is_new)
              or '<p style="font-size:14px;color:#4b5563;margin:12px 0 0">새로 올라온 공고가 없습니다.</p>')
-    if len(every) > n_new:
-        h.append(_heading("이전에 올라온 공고", f"{len(every) - n_new}건"))
-        h.append(_bid_block(view, group_of, focus, lambda it: not it.is_new))
+    if len(main_all) > main_new:
+        h.append(_heading("주요 금융그룹 이전 공고", f"{len(main_all) - main_new}건"))
+        h.append(_bid_block(main_view, group_of, focus, lambda it: not it.is_new))
+    other = _other_block(view, group_of, focus, major)
+    if other:
+        o_new = n_new - main_new
+        h.append(_heading(OTHER_LABEL, f"{len(every) - len(main_all)}건" + (f", 새 공고 {o_new}건" if o_new else "")))
+        h.append(other)
 
     empty = [b for b, v in view.items() if not v and b not in failed]
     if failed:
@@ -1738,9 +1775,10 @@ def build_easy_report(view: Dict[str, List[UnifiedNotice]], days: int, group_of:
         if links:
             h.append(f'<p style="font-size:14px;line-height:1.7;color:#374151;margin:8px 0 0">자동 수집에 실패했습니다. 누르면 공고 페이지가 열립니다.<br>{links}</p>')
     if empty:
-        h.append(f'<p style="font-size:13px;line-height:1.7;color:#6b7280;margin:16px 0 0">기간 내 공고 없음 {len(empty)}곳: {_html.escape(", ".join(empty))}</p>')
+        h.append(f'<p style="font-size:13px;line-height:1.7;color:#6b7280;margin:16px 0 0">기간 내 공고 없음: '
+                 f'{_html.escape(", ".join([b for b in empty if is_major(b)] + ([f"그 외 {n}곳"] if (n := sum(not is_major(b) for b in empty)) else [])))}</p>')
     if news is not None:
-        h.append(_news_block(news, news_status or {}, news_days or days, news_group or {}, news_cap))
+        h.append(_news_block(news, news_status or {}, news_days or days, news_group or {}, news_cap, major))
     h.append('</div>')
     return _doc("".join(h))
 
@@ -1857,6 +1895,8 @@ def main():
     parser.add_argument("--no-retry", action="store_true", help="실패한 기관 재시도 생략")
     parser.add_argument("--style", choices=["easy", "classic"], default=cfg.get("style", "easy"),
                         help="easy(기본): 새 공고 먼저, 그룹별로 묶은 리포트 / classic: 이전의 3열 표")
+    parser.add_argument("--major-groups", type=str, default=cfg.get("major_groups", MAJOR_DEFAULT),
+                        help="위쪽에 그룹별로 보여줄 주요 금융그룹(콤마 구분). 나머지는 아래 한 묶음")
     parser.add_argument("--focus-keywords", type=str, default=cfg.get("focus_keywords", FOCUS_DEFAULT),
                         help="굵게 표시할 관심 키워드(콤마 구분). 기본은 인프라·보안")
 
@@ -2075,11 +2115,21 @@ def main():
         def render(news):
             return build_easy_report(view, args.days, group_of, failed, page_of, focus_regex(args.focus_keywords),
                                      None if args.no_news else news, news_status, args.news_days or args.days,
-                                     {t[1]: t[0] for t in NEWS_TARGETS}, max(1, args.news_max))
+                                     {t[1]: t[0] for t in NEWS_TARGETS}, max(1, args.news_max),
+                                     [x.strip() for x in args.major_groups.split(",") if x.strip()])
         html_content = mail_html = render(news_data)
         if news_data and len(html_content.encode("utf-8")) > MAIL_LIMIT:
-            slim = trim_news(news_data, MAIL_LIMIT - len(render({}).encode("utf-8")))
+            room = MAIL_LIMIT - len(render({}).encode("utf-8"))
+            slim = trim_news(news_data, room)
             mail_html = render(slim)
+            for _ in range(3):                         # 어림값이라 남은 자리가 있으면 더 채운다
+                left = MAIL_LIMIT - len(mail_html.encode("utf-8"))
+                room += left
+                more = trim_news(news_data, room)
+                html2 = render(more)
+                if left < 700 or len(html2.encode("utf-8")) > MAIL_LIMIT:
+                    break
+                slim, mail_html = more, html2
             logging.info(f"메일 본문 크기 때문에 뉴스를 {sum(map(len, news_data.values()))}건 중 "
                          f"{sum(map(len, slim.values()))}건만 실음 (HTML 파일에는 모두)")
     else:
