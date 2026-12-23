@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # -*- coding: utf-8 -*-
-"""fsiradar Windows 원클릭 설정: Gmail 정보 저장 + 매일 자동 발송 예약 (setup_windows.bat 이 호출)"""
+"""fsiradar Windows 원클릭 설정: Gmail 정보 저장 + 평일 자동 발송 예약 (setup_windows.bat 이 호출)"""
 import getpass
 import json
 import os
@@ -76,7 +76,7 @@ def main():
 
     days = ask("최근 며칠치 공고를 보낼까요", str(cfg.get("days", 7)))
     days = int(days) if days.isdigit() and int(days) > 0 else 7
-    when = ask("매일 발송 시각 (HH:MM)", cfg.get("time", "07:00"))
+    when = ask("평일 발송 시각 (HH:MM)", cfg.get("time", "07:00"))
     if not re.match(r"^([01]\d|2[0-3]):[0-5]\d$", when):
         when = "07:00"
 
@@ -90,10 +90,10 @@ def main():
     print(f"\n[완료] 설정 저장: {CONFIG_PATH} (비밀번호는 Windows 자격 증명 관리자에 저장)")
 
     if os.name == "nt":
-        cmd = ["schtasks", "/Create", "/F", "/SC", "DAILY", "/ST", when, "/TN", TASK_NAME, "/TR", f'"{RUN_BAT}"']
+        cmd = ["schtasks", "/Create", "/F", "/SC", "WEEKLY", "/D", "MON,TUE,WED,THU,FRI", "/ST", when, "/TN", TASK_NAME, "/TR", f'"{RUN_BAT}"']
         r = subprocess.run(cmd, capture_output=True, text=True, encoding="cp949", errors="replace")
         if r.returncode == 0:
-            print(f"[완료] 작업 스케줄러 등록: '{TASK_NAME}' - 매일 {when}")
+            print(f"[완료] 작업 스케줄러 등록: '{TASK_NAME}' - 평일 {when} (토·일·공휴일 제외)")
             print("       (PC가 켜져 있고 이 계정으로 로그인된 상태에서 실행됩니다)")
         else:
             print(f"[오류] 작업 스케줄러 등록 실패: {(r.stderr or r.stdout).strip()}")

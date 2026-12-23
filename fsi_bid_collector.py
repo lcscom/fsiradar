@@ -530,13 +530,14 @@ SOURCES: List[Source] = [
     Source(G_KDB, "KDB산업은행", "https://www.kdb.co.kr/CHHMMA00N00.act?_mnuId=IHIHIH0001", mode="selenium"),
     # ---- 금융 유관기관 (나라장터 병행: G2B_ORGS) ----
     Source(G_INFRA, "코스콤", "https://www.koscom.co.kr/portal/bbs/B0000002/list.do?menuNo=200453", bid_only=True),
-    Source(G_INFRA, "금융결제원", "https://www.kftc.or.kr/?category=tender"),
+    Source(G_INFRA, "금융결제원", "https://www.kftc.or.kr/notice/bidAll", bid_only=True),
     Source(G_INFRA, "금융보안원", "https://www.fsec.or.kr/bbs/68", bid_only=True),
     Source(G_INFRA, "한국거래소", "https://info.krx.co.kr/main/main.jsp"),
     Source(G_INFRA, "한국예탁결제원", "https://ksd.or.kr/ko/"),
     Source(G_INFRA, "금융감독원", "https://fss.or.kr/fss/bbs/B0000191/list.do?menuNo=200222", bid_only=True),
     Source(G_INFRA, "한국투자공사", "https://www.kic.kr/ko/news/announcements/bidding", bid_only=True),
     Source(G_INFRA, "여신금융협회", "https://www.crefia.or.kr/"),
+    Source(G_INFRA, "금융투자협회", "https://www.kofia.or.kr/brd/m_17/list.do"),
     # ---- NICE그룹 ----
     Source(G_NICE, "NICE평가정보", "https://www.niceinfo.co.kr/ir/notification.nice"),
     Source(G_NICE, "NICE홀딩스", "https://www.nice.co.kr/ko/ir/irlist"),
@@ -561,13 +562,14 @@ SOURCES: List[Source] = [
     # ---- 손해보험 ----
     Source(G_FIRE, "삼성화재 협력사 입찰", "https://nbuy.samsungfire.com/gs/page/NPGEGSB00001.do", bid_only=True),
     Source(G_FIRE, "현대해상", "https://www.hi.co.kr/serviceAction.do?menuId=100931"),
-    Source(G_FIRE, "DB손해보험", "https://www.idbins.com/FWMAIV5827.do?PCRe=Y", bid_only=True),
+    Source(G_FIRE, "DB손해보험(사업안내)", "https://www.idbins.com/FWMAIV5827.do?PCRe=Y", bid_only=True),
+    Source(G_FIRE, "DB손해보험(IT입찰공고)", "https://www.idbins.com/FWMAIV5829.do", bid_only=True),
     Source(G_FIRE, "한화손해보험", "https://www.hwgeneralins.com/notice/ir/bidding-notice-list.do", bid_only=True),
     Source(G_FIRE, "흥국화재", "https://www.heungkukfire.co.kr/FRW/companyIntro/tender.do", bid_only=True),
     Source(G_FIRE, "메리츠화재", "https://www.meritzfire.com/"),
     # ---- 카드·인터넷은행 ----
-    Source(G_CARD, "BC카드", "https://www.bccard.com/app/card/html/company/company/obtain/announcement/announce.jsp", bid_only=True),
-    Source(G_CARD, "케이뱅크", "https://www.kbanknow.com/ib20/mnu/HOMBKI030200"),
+    Source(G_CARD, "BC카드 구매시스템", "https://bcbid.bccard.com/bcbuyer/spLogin.do", bid_only=True),
+    Source(G_CARD, "케이뱅크", "https://www.kbanknow.com/web/about/notice/list?tab=biz-noti", bid_only=True),
     Source(G_CARD, "토스뱅크", "https://www.tossbank.com/about/investment/business-announcement", bid_only=True),
     # ---- 상호금융 ----
     Source(G_COOP, "신협중앙회", "https://www.cu.co.kr/cu/na/ntt/selectNttList.do?mi=100008&bbsId=1021", bid_only=True),
@@ -656,6 +658,22 @@ def _clean_title(text: str) -> str:
 GENERIC_LINK_RE = re.compile(r"^(자세히\s*보기|상세\s*보기|더\s*보기|바로\s*가기|내용\s*보기|보기|다운로드|첨부.*|view|more|download)$", re.I)
 
 
+# 상세 링크가 javascript 함수인 게시판: (목록 URL에 들어 있는 문자열, 함수 인자 패턴, 상세 주소)
+JS_DETAIL = [
+    ("securities.miraeasset.com", re.compile(r"view\(\s*'(\d+)'\s*,\s*'\d+'"),
+     "https://securities.miraeasset.com/bbs/board/message/view.do?messageId={0}&categoryId=1959"),
+]
+
+
+def _js_detail(row, base_url: str) -> str:
+    for host, rx, tmpl in JS_DETAIL:
+        if host in base_url:
+            m = rx.search(str(row))
+            if m:
+                return tmpl.format(*m.groups())
+    return ""
+
+
 def _row_title_url(row, base_url: str, prefer_re=None) -> Tuple[str, str]:
     best_t, best_h, cands = "", "", []
     for a in row.find_all("a"):
@@ -683,6 +701,8 @@ def _row_title_url(row, base_url: str, prefer_re=None) -> Tuple[str, str]:
     url = base_url
     if best_h and not best_h.lower().startswith(("javascript", "#")):
         url = urljoin(base_url, best_h)
+    else:
+        url = _js_detail(row, base_url) or base_url
     return best_t, url
 
 
@@ -785,16 +805,30 @@ def _dedupe_rows(rows):
 TAIL_NOISE_RE = re.compile(r"(\s+연락처\s*[\d\-]+)?(\s+조회수?\s*[\d,]+)?(\s+신규)?\s*$")
 
 
-def _to_notices(src: Source, rows, cutoff: datetime) -> List[UnifiedNotice]:
-    out = []
+LATEST: Dict[str, List[UnifiedNotice]] = {}   # 기관별 '기간 이전의 가장 최근 공고' (최대 2건, 90일 이내)
+LATEST_DAYS, LATEST_MAX = 90, 2
+FOUND_URL: Dict[str, str] = {}                # 첫 화면에서 메뉴를 눌러 찾아낸 실제 입찰 게시판 주소
+
+
+def _to_notices(src: Source, rows, cutoff: datetime, bid_page: bool = False) -> List[UnifiedNotice]:
+    """bid_page=True: 입찰 메뉴로 들어간 화면이라 제목에 '입찰'이 없어도 공고로 본다"""
+    out, older = [], []
+    oldest = datetime.now() - timedelta(days=LATEST_DAYS)
     for dt, date_str, title, url in _dedupe_rows(rows):
-        if dt < cutoff:
-            continue
         title = TAIL_NOISE_RE.sub("", title).strip()
-        if not src.bid_only and (not BID_RE.search(title) or BID_EXCLUDE_RE.search(title)):
+        if not (src.bid_only or bid_page) and not BID_RE.search(title):
+            continue
+        if not src.bid_only and BID_EXCLUDE_RE.search(title):
+            continue
+        if dt < cutoff:
+            if dt >= oldest:
+                older.append((dt, UnifiedNotice(bank=src.name, date_str=date_str, title=title, url=url, is_new=False)))
             continue
         out.append(UnifiedNotice(bank=src.name, date_str=date_str, title=title, url=url, is_new=check_is_new(dt)))
     out.sort(key=lambda n: n.date_str, reverse=True)
+    older.sort(key=lambda x: x[0], reverse=True)
+    if older or src.name not in LATEST:
+        LATEST[src.name] = [n for _, n in older[:LATEST_MAX]]
     return out
 
 
@@ -873,6 +907,7 @@ def _new_driver():
     return driver
 
 
+BID_MENUS = ["입찰공고", "입찰정보", "입찰안내", "입찰/제안", "구매공고", "사업공고", "제안공고", "입찰"]
 MENU_HINTS = ["입찰공고", "입찰정보", "입찰안내", "입찰/제안", "구매공고", "사업공고", "제안공고", "입찰", "공고", "공지사항"]
 DEBUG = {"dir": ""}
 RECENT: Dict[str, int] = {}      # 기관별 '기간 내 행 수' (필터 전)
@@ -881,6 +916,12 @@ RECENT: Dict[str, int] = {}      # 기관별 '기간 내 행 수' (필터 전)
 def _parse_all_frames(driver, base_url: str, depth: int = 0, prefer_re=None):
     """현재 문서 + (i)frame 내부(2단계까지)에서 행을 모아 가장 많이 잡힌 쪽을 사용"""
     best = []
+    try:                                      # 메뉴 이동·iframe 안에서도 상대 링크가 맞게 풀리도록 실제 문서 주소를 기준으로 쓴다
+        here = driver.execute_script("return location.href")
+        if isinstance(here, str) and here.startswith("http"):
+            base_url = here
+    except Exception:
+        pass
     try:
         best = parse_generic(driver.page_source, base_url, prefer_re)
     except Exception:
@@ -921,9 +962,9 @@ def _rendered_rows(driver, base_url: str, tries: int = 8, prefer_re=None):
     return rows
 
 
-def _click_menu_hint(driver) -> bool:
+def _click_menu_hint(driver, words=None):
     """목록이 바로 안 보이는 포털(로그인 메인 등): '입찰공고' 계열 메뉴/탭/더보기를 눌러 목록 화면으로 이동"""
-    for word in MENU_HINTS:
+    for word in (words or MENU_HINTS):
         # 실제 클릭 핸들러가 걸린 요소(a/button) 우선, 그다음 탭 역할의 span/li
         xpaths = [f"//a[normalize-space(.)='{word}']", f"//button[normalize-space(.)='{word}']",
                   f"//a[contains(normalize-space(.),'{word}') and string-length(normalize-space(.))<=12]",
@@ -945,10 +986,39 @@ def _click_menu_hint(driver) -> bool:
                     new = [h for h in driver.window_handles if h not in before]
                     if new:
                         driver.switch_to.window(new[-1])
-                    return True
+                    return word
                 except Exception:
                     continue
     return False
+
+
+def _has_bid(rows) -> bool:
+    return any(BID_RE.search(r[2]) and not BID_EXCLUDE_RE.search(r[2]) for r in rows)
+
+
+def _find_bid_board(driver, src: Source, rows):
+    """날짜 있는 글은 보이지만 입찰 글이 하나도 없을 때(첫 화면의 뉴스·공지 등) 입찰 메뉴/탭을 눌러 본다.
+    메뉴를 누르기 전에는 없던 행만 입찰 공고로 인정하므로 뉴스가 섞이지 않는다."""
+    before = {(r[1], r[2]) for r in rows}
+    try:
+        old_url = driver.current_url
+    except Exception:
+        old_url = src.url
+    for _ in range(2):                         # 상위 메뉴 → 하위 메뉴까지
+        if not _click_menu_hint(driver, BID_MENUS):
+            return []
+        for _i in range(5):
+            time.sleep(1.2)
+            try:
+                here = driver.current_url
+            except Exception:
+                here = src.url
+            fresh = [r for r in _parse_all_frames(driver, here, 0, None) if (r[1], r[2]) not in before]
+            if fresh:
+                if here != old_url:
+                    FOUND_URL[src.name] = here
+                return fresh
+    return []
 
 
 def _dump_debug(driver, src: Source):
@@ -1001,19 +1071,31 @@ def collect_selenium(driver, src: Source, days: int) -> Tuple[List[UnifiedNotice
         WebDriverWait(driver, 20).until(lambda d: d.execute_script("return document.readyState") in ("interactive", "complete"))
     except Exception:
         pass
-    all_rows, seen, page = [], set(), 1
+    all_rows, seen, page, bid_page = [], set(), 1, False
     while page <= src.max_pages:
-        pref = None if src.bid_only else BID_RE
+        pref = None if (src.bid_only or bid_page) else BID_RE
         rows = _rendered_rows(driver, src.url, 8, pref)
         if not rows and page == 1:            # 목록이 안 보이면 메뉴를 눌러 들어가 본다(최대 2회)
             for _ in range(2):
-                if not _click_menu_hint(driver):
+                word = _click_menu_hint(driver)
+                if not word:
                     break
+                if word in BID_MENUS:         # 입찰 메뉴로 들어왔으면 제목 필터를 끈다
+                    bid_page, pref = True, None
                 rows = _rendered_rows(driver, src.url, 4, pref)
                 if rows:
+                    try:
+                        if bid_page and driver.current_url.split("#")[0] != src.url.split("#")[0]:
+                            FOUND_URL[src.name] = driver.current_url
+                    except Exception:
+                        pass
                     break
             if not rows:
                 _dump_debug(driver, src)
+        if page == 1 and rows and not src.bid_only and not _has_bid(rows):
+            found = _find_bid_board(driver, src, rows)
+            if found:
+                rows, bid_page = found, True
         fresh = [r for r in rows if (r[1], r[2]) not in seen]
         if not fresh:
             break
@@ -1021,10 +1103,12 @@ def collect_selenium(driver, src: Source, days: int) -> Tuple[List[UnifiedNotice
         all_rows.extend(fresh)
         if min(r[0] for r in fresh) < cutoff:     # 기간 밖 공고가 보이면 이후 페이지 불필요
             break
+        if bid_page and src.name not in FOUND_URL:   # 첫 화면 탭 안의 목록은 다음 페이지가 없다
+            break
         page += 1
         if not _goto_next_page(driver, src, page):
             break
-    notices = _to_notices(src, all_rows, cutoff)
+    notices = _to_notices(src, all_rows, cutoff, bid_page)
     RECENT[src.name] = sum(1 for r in all_rows if r[0] >= cutoff)
     if RECENT[src.name] and not notices:
         _dump_debug(driver, src)              # 기간 내 글은 있는데 공고 0건 → 원인 확인용 화면 저장
@@ -1092,6 +1176,8 @@ def run_selenium_queue(jobs: List[Source], days: int, workers: int, results: dic
                         note += f" → static 실패({type(e).__name__})"
                 results[s.name] = items
                 if raw:
+                    if s.name in FOUND_URL:
+                        note += " · 입찰 메뉴에서 찾음"
                     status[s.name] = f"{note}: 행 {raw}(기간 내 {RECENT.get(s.name, 0)}) → 공고 {len(items)}"
                 elif "실패" in note:
                     status[s.name] = f"실패: {note}"
@@ -1631,6 +1717,18 @@ def _bid_rows(items: List[UnifiedNotice], focus, who: str = "", mark_new: bool =
     return "".join(out)
 
 
+def _latest_block(view, latest, group_of, focus, pick, days: int) -> str:
+    """기간 안에 공고가 없던 기관의 가장 최근 공고. 수집 실패와 '원래 공고가 뜸한 곳'을 구분해 보여 준다"""
+    items = [(b, it) for b, v in view.items() if not v and pick(b) for it in (latest.get(b) or [])[:1]]
+    if not items:
+        return ""
+    items.sort(key=lambda x: re.sub(r"\D", "", x[1].date_str), reverse=True)
+    rows = "".join(_bid_rows([it], focus, who=b) for b, it in items)
+    return (f'<p style="font-size:14px;line-height:1.6;color:#374151;margin:24px 0 0;padding-bottom:6px;border-bottom:1px solid #d1d5db">'
+            f'<b>최근 {days}일 안에 공고가 없던 {len(items)}곳의 마지막 공고</b></p>'
+            f'<table role="presentation" style="width:100%;border-collapse:collapse;font-size:14px;line-height:1.45;margin-top:4px">{rows}</table>')
+
+
 def _bid_block(view: Dict[str, List[UnifiedNotice]], group_of, focus, pick) -> str:
     """그룹 → 기관 → 공고 순. pick(it)이 참인 공고만."""
     html, last_group = [], None
@@ -1716,7 +1814,7 @@ def trim_news(news: Dict[str, List[NewsItem]], budget: int) -> Dict[str, List[Ne
 
 def build_easy_report(view: Dict[str, List[UnifiedNotice]], days: int, group_of: Dict[str, str], failed: Dict[str, str],
                       url_of: Dict[str, str], focus, news=None, news_status=None, news_days: int = 0,
-                      news_group: Dict[str, str] = None, news_cap: int = 5, major=None) -> str:
+                      news_group: Dict[str, str] = None, news_cap: int = 5, major=None, latest=None) -> str:
     now = datetime.now()
     major = set(major or MAJOR_DEFAULT.split(","))
     is_major = lambda b: group_of.get(b, "기타") in major
@@ -1755,13 +1853,17 @@ def build_easy_report(view: Dict[str, List[UnifiedNotice]], days: int, group_of:
     if len(main_all) > main_new:
         h.append(_heading("주요 금융그룹 이전 공고", f"{len(main_all) - main_new}건"))
         h.append(_bid_block(main_view, group_of, focus, lambda it: not it.is_new))
+    latest = latest or {}
+    h.append(_latest_block(view, latest, group_of, focus, is_major, days))
     other = _other_block(view, group_of, focus, major)
-    if other:
+    other_last = _latest_block(view, latest, group_of, focus, lambda b: not is_major(b), days)
+    if other or other_last:
         o_new = n_new - main_new
         h.append(_heading(OTHER_LABEL, f"{len(every) - len(main_all)}건" + (f", 새 공고 {o_new}건" if o_new else "")))
-        h.append(other)
+        h.append(other or f'<p style="font-size:14px;color:#4b5563;margin:12px 0 0">최근 {days}일 안에 올라온 공고가 없습니다.</p>')
+        h.append(other_last)
 
-    empty = [b for b, v in view.items() if not v and b not in failed]
+    empty = [b for b, v in view.items() if not v and b not in failed and not latest.get(b)]
     if failed:
         links = ", ".join((f'<a href="{_html.escape(url_of[b], quote=True)}" target="_blank" style="color:#1d4ed8">{_html.escape(b)}</a>'
                            if url_of.get(b) else _html.escape(b)) for b in view if b in failed and not view[b] and not b.endswith("(나라장터)"))
@@ -1775,8 +1877,10 @@ def build_easy_report(view: Dict[str, List[UnifiedNotice]], days: int, group_of:
         if links:
             h.append(f'<p style="font-size:14px;line-height:1.7;color:#374151;margin:8px 0 0">자동 수집에 실패했습니다. 누르면 공고 페이지가 열립니다.<br>{links}</p>')
     if empty:
-        h.append(f'<p style="font-size:13px;line-height:1.7;color:#6b7280;margin:16px 0 0">기간 내 공고 없음: '
-                 f'{_html.escape(", ".join([b for b in empty if is_major(b)] + ([f"그 외 {n}곳"] if (n := sum(not is_major(b) for b in empty)) else [])))}</p>')
+        names = ", ".join((f'<a href="{_html.escape(url_of[b], quote=True)}" target="_blank" style="color:#4b5563">{_html.escape(b)}</a>'
+                           if url_of.get(b) else _html.escape(b)) for b in sorted(empty, key=lambda b: not is_major(b)))
+        h.append(f'<p style="font-size:13px;line-height:1.7;color:#6b7280;margin:16px 0 0">기간 내 공고 없음: 게시판은 열렸지만 '
+                 f'최근 글에 입찰 공고가 없는 {len(empty)}곳입니다. {names}</p>')
     if news is not None:
         h.append(_news_block(news, news_status or {}, news_days or days, news_group or {}, news_cap, major))
     h.append('</div>')
@@ -1845,6 +1949,41 @@ def secret_from_keyring(name: str) -> str:
         return ""
 
 
+KR_HOLIDAYS = {                       # 평일에 걸리는 공휴일·대체공휴일 (주말은 요일로 거른다). 2027년은 우주항공청 월력요항과 대조
+    "2026-01-01": "신정연휴", "2026-02-16": "설날 전날", "2026-02-17": "설날",
+    "2026-02-18": "설날 다음날", "2026-03-02": "삼일절 대체공휴일", "2026-05-01": "노동절",
+    "2026-05-05": "어린이날", "2026-05-25": "부처님오신날 대체공휴일", "2026-06-03": "지방선거일",
+    "2026-07-17": "제헌절", "2026-08-17": "광복절 대체공휴일", "2026-09-24": "추석 전날",
+    "2026-09-25": "추석", "2026-10-05": "개천절 대체공휴일", "2026-10-09": "한글날",
+    "2026-12-25": "기독탄신일",
+    "2027-01-01": "신정연휴", "2027-02-08": "설날 다음날", "2027-02-09": "설날 대체공휴일",
+    "2027-03-01": "삼일절", "2027-05-03": "노동절 대체공휴일", "2027-05-05": "어린이날",
+    "2027-05-13": "부처님오신날", "2027-07-19": "제헌절 대체공휴일", "2027-08-16": "광복절 대체공휴일",
+    "2027-09-14": "추석 전날", "2027-09-15": "추석", "2027-09-16": "추석 다음날",
+    "2027-10-04": "개천절 대체공휴일", "2027-10-11": "한글날 대체공휴일", "2027-12-27": "기독탄신일 대체공휴일",
+    "2028-01-26": "설날 전날", "2028-01-27": "설날", "2028-01-28": "설날 다음날",
+    "2028-03-01": "삼일절", "2028-04-12": "국회의원 선거일", "2028-05-01": "노동절",
+    "2028-05-02": "부처님오신날", "2028-05-05": "어린이날", "2028-06-06": "현충일",
+    "2028-07-17": "제헌절", "2028-08-15": "광복절", "2028-10-02": "추석 전날",
+    "2028-10-03": "개천절; 추석", "2028-10-04": "추석 다음날", "2028-10-05": "추석 대체공휴일",
+    "2028-10-09": "한글날", "2028-12-25": "기독탄신일",
+}
+
+
+def closed_reason(day, extra=()) -> str:
+    """발송하지 않는 날이면 이유(토요일·일요일·공휴일 이름), 평일이면 빈 문자열"""
+    if day.weekday() >= 5:
+        return "토요일" if day.weekday() == 5 else "일요일"
+    key = day.strftime("%Y-%m-%d")
+    if key in KR_HOLIDAYS:
+        return KR_HOLIDAYS[key]
+    if key in {str(x).strip() for x in extra}:
+        return "추가 지정 휴일"
+    if key > max(KR_HOLIDAYS)[:4] + "-12-31":
+        logging.warning(f"{key[:4]}년 공휴일 표가 없어 주말만 거릅니다. 설정 파일의 holidays 에 날짜를 추가하세요.")
+    return ""
+
+
 def main():
     for stream in (sys.stdout, sys.stderr):        # Windows 콘솔/작업 스케줄러 로그에서 한글 깨짐 방지
         try:
@@ -1900,7 +2039,15 @@ def main():
     parser.add_argument("--focus-keywords", type=str, default=cfg.get("focus_keywords", FOCUS_DEFAULT),
                         help="굵게 표시할 관심 키워드(콤마 구분). 기본은 인프라·보안")
 
+    parser.add_argument("--weekdays-only", action="store_true",
+                        help="토·일·공휴일이면 수집도 발송도 하지 않고 바로 종료 (예약 실행용)")
+
     args = parser.parse_args()
+    if args.weekdays_only:
+        why = closed_reason(datetime.now(), cfg.get("holidays") or [])
+        if why:
+            logging.info(f"오늘은 {why}이라 수집과 메일 발송을 건너뜁니다.")
+            return
     if cfg.get("hide_empty"):
         args.hide_empty = True
     if cfg.get("news") is False:
@@ -2106,7 +2253,10 @@ def main():
         group_of = {s_.name: s_.group for s_ in primary}
         group_of.update({n: g for g, n, _ in legacy})
         group_of.update({n: g for n, g, _ in g2b_orgs})
-        page_of = {s_.name: s_.url for s_ in SOURCES}
+        page_of = {s_.name: FOUND_URL.get(s_.name) or s_.url for s_ in SOURCES}
+        latest = {n: v for n, v in LATEST.items() if n in ordered_data and not ordered_data[n] and n not in failed}
+        if kws:
+            latest = {n: [it for it in v if any(k in it.title.lower() for k in kws)] for n, v in latest.items()}
         view, merged = merge_for_view(ordered_data, group_of)
         total_count -= merged
         if merged:
@@ -2116,7 +2266,7 @@ def main():
             return build_easy_report(view, args.days, group_of, failed, page_of, focus_regex(args.focus_keywords),
                                      None if args.no_news else news, news_status, args.news_days or args.days,
                                      {t[1]: t[0] for t in NEWS_TARGETS}, max(1, args.news_max),
-                                     [x.strip() for x in args.major_groups.split(",") if x.strip()])
+                                     [x.strip() for x in args.major_groups.split(",") if x.strip()], latest)
         html_content = mail_html = render(news_data)
         if news_data and len(html_content.encode("utf-8")) > MAIL_LIMIT:
             room = MAIL_LIMIT - len(render({}).encode("utf-8"))
@@ -2158,11 +2308,15 @@ def main():
         url_of = {s.name: s.url for s in SOURCES}
         with open(args.status, "w", newline="", encoding="utf-8-sig") as f:
             writer = csv.writer(f)
-            writer.writerow(["기관명", "수집상태", "목록URL"])
+            writer.writerow(["기관명", "수집상태", "목록URL", "판정", "기간 이전 최근 공고"])
             for n in ordered_names:
-                writer.writerow([n, status.get(n, "미실행"), url_of.get(n, "")])
+                last = LATEST.get(n) or []
+                verdict = ("실패" if n in failed else "공고 있음" if all_data.get(n) else
+                           "정상 (기간 내 공고 없음)" if last else "게시판은 열렸지만 입찰 글 없음")
+                writer.writerow([n, status.get(n, "미실행"), FOUND_URL.get(n) or url_of.get(n, ""), verdict,
+                                 f"{last[0].date_str} {last[0].title}" if last else ""])
             for n, st in news_status.items():
-                writer.writerow([f"[뉴스] {n}", st, NEWS_RSS])
+                writer.writerow([f"[뉴스] {n}", st, NEWS_RSS, "", ""])
         logging.info(f"상태 진단 저장 완료: {args.status} (실패/미검출 {len(failed)}곳)")
 
     elapsed = round(time.time() - start_time, 2)
