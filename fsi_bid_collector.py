@@ -446,6 +446,8 @@ class Source:
 
 G_KB, G_SH, G_HN, G_WR, G_NH, G_IBK, G_JB, G_BNK, G_IM, G_KDB = (
     "KB금융", "신한금융", "하나금융", "우리금융", "NH농협금융", "IBK금융", "JB금융", "BNK금융", "iM금융", "KDB")
+G_INFRA, G_NICE, G_SEC, G_LIFE, G_FIRE, G_CARD, G_COOP = (
+    "금융 유관기관", "NICE그룹", "증권", "생명보험", "손해보험", "카드·인터넷은행", "상호금융·정책금융")
 
 SOURCES: List[Source] = [
     # ---- KB금융그룹 ----
@@ -526,6 +528,51 @@ SOURCES: List[Source] = [
     Source(G_IM, "iM데이터시스템", "https://www.imds.co.kr/ns03.ds"),
     # ---- KDB ----
     Source(G_KDB, "KDB산업은행", "https://www.kdb.co.kr/CHHMMA00N00.act?_mnuId=IHIHIH0001", mode="selenium"),
+    # ---- 금융 유관기관 (나라장터 병행: G2B_ORGS) ----
+    Source(G_INFRA, "코스콤", "https://www.koscom.co.kr/portal/bbs/B0000002/list.do?menuNo=200453", bid_only=True),
+    Source(G_INFRA, "금융결제원", "https://www.kftc.or.kr/?category=tender"),
+    Source(G_INFRA, "금융보안원", "https://www.fsec.or.kr/bbs/68", bid_only=True),
+    Source(G_INFRA, "한국거래소", "https://info.krx.co.kr/main/main.jsp"),
+    Source(G_INFRA, "한국예탁결제원", "https://ksd.or.kr/ko/"),
+    Source(G_INFRA, "금융감독원", "https://fss.or.kr/fss/bbs/B0000191/list.do?menuNo=200222", bid_only=True),
+    Source(G_INFRA, "한국투자공사", "https://www.kic.kr/ko/news/announcements/bidding", bid_only=True),
+    Source(G_INFRA, "여신금융협회", "https://www.crefia.or.kr/"),
+    # ---- NICE그룹 ----
+    Source(G_NICE, "NICE평가정보", "https://www.niceinfo.co.kr/ir/notification.nice"),
+    Source(G_NICE, "NICE홀딩스", "https://www.nice.co.kr/ko/ir/irlist"),
+    Source(G_NICE, "NICE신용정보", "https://niceamc.co.kr/"),
+    Source(G_NICE, "NICE신용평가", "https://www.nicerating.com/"),
+    Source(G_NICE, "NICE디앤비", "https://www.nicednb.com/"),
+    # ---- 증권 ----
+    Source(G_SEC, "한국투자증권", "https://securities.koreainvestment.com/main/Main.jsp"),
+    Source(G_SEC, "미래에셋증권", "https://securities.miraeasset.com/bbs/board/message/list.do?categoryId=1959"),
+    Source(G_SEC, "교보증권", "https://www.iprovest.com/weblogic/CINRServlet?mode=list&scr_id=1399&gubun=14&sltGubun=0&pageNum=1", bid_only=True,
+           page_tmpl="https://www.iprovest.com/weblogic/CINRServlet?mode=list&scr_id=1399&gubun=14&sltGubun=0&pageNum={page}"),
+    Source(G_SEC, "한화투자증권", "https://www.hanwhawm.com/main/main/index.cmd"),
+    Source(G_SEC, "유안타증권", "https://www.myasset.com/myasset/main/index.cmd"),
+    Source(G_SEC, "현대차증권", "https://www.hmsec.com/"),
+    # ---- 생명보험 ----
+    Source(G_LIFE, "교보생명", "https://www.kyobo.com/dgt/web/customer/notice/list"),
+    Source(G_LIFE, "한화생명 구매시스템", "https://gaps.hanwhalife.com/"),
+    Source(G_LIFE, "삼성생명서비스", "https://www.samsunglifeservice.com/customer/notice/list.do?top=4&sub=1&sub1=0"),
+    Source(G_LIFE, "KDB생명", "https://www.kdblife.com/"),
+    Source(G_LIFE, "푸본현대생명", "https://www.fubonhyundai.com/"),
+    Source(G_LIFE, "메트라이프생명", "https://www.metlife.co.kr/customer-service/contact-us/announcement-event/"),
+    # ---- 손해보험 ----
+    Source(G_FIRE, "삼성화재 협력사 입찰", "https://nbuy.samsungfire.com/gs/page/NPGEGSB00001.do", bid_only=True),
+    Source(G_FIRE, "현대해상", "https://www.hi.co.kr/serviceAction.do?menuId=100931"),
+    Source(G_FIRE, "DB손해보험", "https://www.idbins.com/FWMAIV5827.do?PCRe=Y", bid_only=True),
+    Source(G_FIRE, "한화손해보험", "https://www.hwgeneralins.com/notice/ir/bidding-notice-list.do", bid_only=True),
+    Source(G_FIRE, "흥국화재", "https://www.heungkukfire.co.kr/FRW/companyIntro/tender.do", bid_only=True),
+    Source(G_FIRE, "메리츠화재", "https://www.meritzfire.com/"),
+    # ---- 카드·인터넷은행 ----
+    Source(G_CARD, "BC카드", "https://www.bccard.com/app/card/html/company/company/obtain/announcement/announce.jsp", bid_only=True),
+    Source(G_CARD, "케이뱅크", "https://www.kbanknow.com/ib20/mnu/HOMBKI030200"),
+    Source(G_CARD, "토스뱅크", "https://www.tossbank.com/about/investment/business-announcement", bid_only=True),
+    # ---- 상호금융 ----
+    Source(G_COOP, "신협중앙회", "https://www.cu.co.kr/cu/na/ntt/selectNttList.do?mi=100008&bbsId=1021", bid_only=True),
+    Source(G_COOP, "새마을금고중앙회", "https://www.kfcc.co.kr/index.do"),
+    Source(G_COOP, "수협중앙회", "https://www.suhyup.co.kr/suhyup/223/subview.do", bid_only=True),
 ]
 
 # 기존 6개 전용 수집기 (출력 순서 유지용: 그룹 → 기관명 → 함수)
@@ -537,9 +584,12 @@ LEGACY = [
     (G_NH, "농협", scrape_nh),
     (G_IBK, "IBK기업은행", scrape_ibk),
 ]
-GROUP_ORDER = [G_KB, G_SH, G_HN, G_WR, G_NH, G_IBK, G_JB, G_BNK, G_IM, G_KDB]
+GROUP_ORDER = [G_KB, G_SH, G_HN, G_WR, G_NH, G_IBK, G_JB, G_BNK, G_IM, G_KDB,
+               G_INFRA, G_NICE, G_SEC, G_LIFE, G_FIRE, G_CARD, G_COOP]
 GROUP_COLORS = {G_KB: "#ffbc00", G_SH: "#0046ff", G_HN: "#008485", G_WR: "#0072bc", G_NH: "#009341",
-                G_IBK: "#0056a6", G_JB: "#14397f", G_BNK: "#d0211c", G_IM: "#00c4a8", G_KDB: "#1b4fa0"}
+                G_IBK: "#0056a6", G_JB: "#14397f", G_BNK: "#d0211c", G_IM: "#00c4a8", G_KDB: "#1b4fa0",
+                G_INFRA: "#374151", G_NICE: "#6d28d9", G_SEC: "#b45309", G_LIFE: "#0f766e", G_FIRE: "#be123c",
+                G_CARD: "#1d4ed8", G_COOP: "#4d7c0f"}
 
 
 def _dates_in(text: str) -> List[datetime]:
@@ -1088,6 +1138,13 @@ G2B_OPS = [("용역", "getBidPblancListInfoServcPPSSrch02"), ("물품", "getBidP
 G2B_ORGS = [
     ("IBK기업은행(나라장터)", G_IBK, {"dminsttNm": "중소기업은행"}),
     ("KDB산업은행(나라장터)", G_KDB, {"dminsttNm": "한국산업은행"}),
+    # 수요기관명은 일부만 넣어도 조회된다(명세 v1.3) → "(주)한국거래소", "사단법인 금융보안원"도 잡힘
+    *[(f"{n}(나라장터)", G_INFRA, {"dminsttNm": n}) for n in (
+        "코스콤", "금융결제원", "금융보안원", "한국거래소", "한국예탁결제원", "한국증권금융", "한국신용정보원", "보험개발원",
+        "금융감독원", "한국은행", "예금보험공사", "한국투자공사")],
+    *[(f"{n}(나라장터)", G_COOP, {"dminsttNm": n}) for n in (
+        "한국수출입은행", "한국자산관리공사", "한국주택금융공사", "신용보증기금", "기술보증기금", "서민금융진흥원", "신용회복위원회",
+        "한국무역보험공사", "서울보증보험", "수협은행", "신협중앙회", "새마을금고중앙회", "저축은행중앙회")],
 ]
 
 
@@ -1202,6 +1259,20 @@ NEWS_TARGETS = [
     (G_IM, "iM금융", "iM금융", ["iM금융"]),
     (G_IM, "iM뱅크", "iM뱅크", ["iM뱅크", "아이엠뱅크"]),
     (G_KDB, "KDB산업은행", "KDB산업은행", ["산업은행", "KDB"]),
+    *[(g, n, n, keys or [n]) for g, n, keys in (
+        (G_INFRA, "코스콤", None), (G_INFRA, "금융결제원", None), (G_INFRA, "금융보안원", None),
+        (G_INFRA, "한국거래소", ["한국거래소", "KRX"]), (G_INFRA, "한국예탁결제원", ["예탁결제원", "예탁원"]),
+        (G_NICE, "NICE평가정보", ["NICE평가정보", "나이스평가정보"]), (G_NICE, "NICE정보통신", ["NICE정보통신", "나이스정보통신"]),
+        (G_NICE, "한국전자금융", None),
+        (G_SEC, "한국투자증권", ["한국투자증권", "한투증권", "한투"]), (G_SEC, "미래에셋증권", None), (G_SEC, "삼성증권", None),
+        (G_SEC, "키움증권", None), (G_SEC, "메리츠증권", None), (G_SEC, "대신증권", None),
+        (G_LIFE, "삼성생명", None), (G_LIFE, "한화생명", None), (G_LIFE, "교보생명", None), (G_LIFE, "미래에셋생명", None),
+        (G_LIFE, "흥국생명", None),
+        (G_FIRE, "삼성화재", None), (G_FIRE, "현대해상", None), (G_FIRE, "DB손해보험", ["DB손해보험", "DB손보"]),
+        (G_FIRE, "메리츠화재", None), (G_FIRE, "한화손해보험", ["한화손해보험", "한화손보"]),
+        (G_CARD, "삼성카드", None), (G_CARD, "현대카드", None), (G_CARD, "롯데카드", None), (G_CARD, "BC카드", ["BC카드", "비씨카드"]),
+        (G_CARD, "카카오뱅크", None), (G_CARD, "케이뱅크", None), (G_CARD, "토스뱅크", None),
+        (G_COOP, "새마을금고", None), (G_COOP, "신협중앙회", ["신협"]), (G_COOP, "수협은행", None))],
 ]
 NEWS_SKIP_RE = re.compile(r"\[(인사|부고|부음|포토|사진|게시판|동정)\]|^(인사|부고)\b")
 
@@ -1513,7 +1584,7 @@ def merge_for_view(data: Dict[str, List[UnifiedNotice]], group_of: Dict[str, str
     for bank, items in data.items():
         keep = []
         for it in items:
-            t, tags = tidy_title(it.title)
+            t, tags = tidy_title(re.sub(r"^\[(용역|물품|공사|외자|기타)\]\s*", "", it.title))
             digits = re.sub(r"\D", "", it.date_str)
             k = (group_of.get(bank, bank), digits, re.sub(r"\W", "", t).lower(), tuple(tags))
             other = (k, bank)
@@ -1549,8 +1620,8 @@ def _bid_rows(items: List[UnifiedNotice], focus) -> str:
         elif hit:
             style += ";font-weight:bold"
         tag_html = "".join(f' <span style="font-size:12px;color:{TAG_STYLE.get(x, "#4b5563")};white-space:nowrap">[{x}]</span>' for x in tags)
-        out.append(f'<tr><td style="width:44px;padding:6px 8px 6px 0;font-size:13px;color:#6b7280;vertical-align:top;white-space:nowrap">{_md(it.date_str)}</td>'
-                   f'<td style="padding:6px 0;font-size:15px;line-height:1.45;vertical-align:top">'
+        out.append(f'<tr valign="top"><td width="44" style="padding:6px 8px 6px 0;font-size:13px;color:#6b7280">{_md(it.date_str)}</td>'
+                   f'<td style="padding:6px 0">'
                    f'<a href="{_html.escape(it.url, quote=True)}" target="_blank" style="{style}">{_html.escape(t)}</a>{tag_html}</td></tr>')
     return "".join(out)
 
@@ -1570,7 +1641,7 @@ def _bid_block(view: Dict[str, List[UnifiedNotice]], group_of, focus, pick) -> s
         html.append(f'<tr><td colspan="2" style="padding:10px 0 4px;font-size:13px;color:#374151;border-bottom:1px solid #e5e7eb">'
                     f'{_html.escape(bank)} <span style="color:#6b7280">{len(rows)}</span></td></tr>')
         html.append(_bid_rows(rows, focus))
-    return f'<table role="presentation" style="width:100%;border-collapse:collapse">{"".join(html)}</table>' if html else ""
+    return f'<table role="presentation" style="width:100%;border-collapse:collapse;font-size:15px;line-height:1.45">{"".join(html)}</table>' if html else ""
 
 
 def _news_block(news: Dict[str, List[NewsItem]], news_status: Dict[str, str], days: int, group_of: Dict[str, str], cap: int) -> str:
@@ -1587,19 +1658,36 @@ def _news_block(news: Dict[str, List[NewsItem]], news_status: Dict[str, str], da
         rows.append(f'<tr><td colspan="2" style="padding:10px 0 4px;font-size:13px;color:#374151;border-bottom:1px solid #e5e7eb">{_html.escape(company)}</td></tr>')
         for n in items:
             press = f' <span style="font-size:12px;color:#6b7280">{_html.escape(n.press)}</span>' if n.press else ""
-            rows.append(f'<tr><td style="width:44px;padding:5px 8px 5px 0;font-size:13px;color:#6b7280;vertical-align:top">{_md(n.date_str)}</td>'
-                        f'<td style="padding:5px 0;font-size:14px;line-height:1.45"><a href="{_html.escape(n.url, quote=True)}" target="_blank" '
+            rows.append(f'<tr valign="top"><td width="44" style="padding:5px 8px 5px 0;font-size:13px;color:#6b7280">{_md(n.date_str)}</td>'
+                        f'<td style="padding:5px 0"><a href="{_html.escape(n.url, quote=True)}" target="_blank" '
                         f'style="color:#111827;text-decoration:none">{_html.escape(n.title)}</a>{press}</td></tr>')
     bad = [c for c, st in news_status.items() if st.startswith("실패")]
     if not rows and not bad:
         return ""
     html = _heading("금융사별 뉴스", f"최근 {days}일")
     if rows:
-        html += f'<table role="presentation" style="width:100%;border-collapse:collapse">{"".join(rows)}</table>'
+        html += f'<table role="presentation" style="width:100%;border-collapse:collapse;font-size:14px;line-height:1.45">{"".join(rows)}</table>'
     if bad:
         html += (f'<p style="font-size:13px;line-height:1.6;color:#6b7280;margin:12px 0 0">뉴스를 가져오지 못한 곳: '
                  f'{_html.escape(", ".join(bad))}</p>')
     return html
+
+
+def trim_news(news: Dict[str, List[NewsItem]], budget: int) -> Dict[str, List[NewsItem]]:
+    """메일에 남은 용량(바이트)만큼 금융사별로 한 건씩 돌아가며 채운다"""
+    slim: Dict[str, List[NewsItem]] = {c: [] for c in news}
+    budget -= 3000                                   # 그룹 제목 등 고정 비용
+    for depth in range(max((len(v) for v in news.values()), default=0)):
+        for c, items in news.items():
+            if depth >= len(items):
+                continue
+            n = items[depth]
+            cost = len(_html.escape(n.url + n.title + n.press).encode("utf-8")) + 260 + (150 if depth == 0 else 0)
+            if cost > budget:
+                return slim
+            budget -= cost
+            slim[c].append(n)
+    return slim
 
 
 def build_easy_report(view: Dict[str, List[UnifiedNotice]], days: int, group_of: Dict[str, str], failed: Dict[str, str],
@@ -1639,9 +1727,15 @@ def build_easy_report(view: Dict[str, List[UnifiedNotice]], days: int, group_of:
     empty = [b for b, v in view.items() if not v and b not in failed]
     if failed:
         links = ", ".join((f'<a href="{_html.escape(url_of[b], quote=True)}" target="_blank" style="color:#1d4ed8">{_html.escape(b)}</a>'
-                           if url_of.get(b) else _html.escape(b)) for b in view if b in failed and not view[b])
-        if links:
+                           if url_of.get(b) else _html.escape(b)) for b in view if b in failed and not view[b] and not b.endswith("(나라장터)"))
+        g2b_bad = [b for b in view if b in failed and not view[b] and b.endswith("(나라장터)")]
+        if links or g2b_bad:
             h.append(_heading("직접 확인할 곳"))
+        if g2b_bad:
+            why = "인증키가 등록되지 않았습니다" if "서비스키" in failed[g2b_bad[0]] else "API 호출에 실패했습니다"
+            h.append(f'<p style="font-size:14px;line-height:1.7;color:#374151;margin:8px 0 0">나라장터 {len(g2b_bad)}개 기관: {why}. '
+                     f'{_html.escape(", ".join(b[:-6] for b in g2b_bad))}</p>')
+        if links:
             h.append(f'<p style="font-size:14px;line-height:1.7;color:#374151;margin:8px 0 0">자동 수집에 실패했습니다. 누르면 공고 페이지가 열립니다.<br>{links}</p>')
     if empty:
         h.append(f'<p style="font-size:13px;line-height:1.7;color:#6b7280;margin:16px 0 0">기간 내 공고 없음 {len(empty)}곳: {_html.escape(", ".join(empty))}</p>')
@@ -1890,8 +1984,18 @@ def main():
     for extra in [x.strip() for x in args.g2b_orgs.split(",") if x.strip()]:
         g2b_orgs.append((f"{extra}(나라장터)", "나라장터", {"dminsttNm": extra}))
     if args.g2b_key and g2b_orgs:
+        first, rest = g2b_orgs[0], g2b_orgs[1:]
+        try:
+            all_data[first[0]], status[first[0]] = collect_g2b(first[0], first[2], args.days, args.g2b_key, args.g2b_base)
+        except Exception as e:
+            all_data[first[0]], status[first[0]] = [], f"실패(나라장터 API): {type(e).__name__}"
+        logging.info(f"[{first[0]}] {status[first[0]]}")
+        if "등록되지 않은 서비스키" in status[first[0]]:      # 키 문제면 나머지 기관도 똑같이 실패하므로 부르지 않는다
+            for n, _, _ in rest:
+                all_data[n], status[n] = [], status[first[0]]
+            rest = []
         with concurrent.futures.ThreadPoolExecutor(max_workers=4) as executor:
-            futs = {executor.submit(collect_g2b, n, q, args.days, args.g2b_key, args.g2b_base): n for n, g, q in g2b_orgs}
+            futs = {executor.submit(collect_g2b, n, q, args.days, args.g2b_key, args.g2b_base): n for n, g, q in rest}
             for fut in concurrent.futures.as_completed(futs):
                 n = futs[fut]
                 try:
@@ -1968,17 +2072,16 @@ def main():
         if merged:
             logging.info(f"같은 그룹 두 게시판에 겹쳐 올라온 공고 {merged}건은 리포트에서 한 번만 표시 (CSV에는 모두 저장)")
 
-        def render(cap):
+        def render(news):
             return build_easy_report(view, args.days, group_of, failed, page_of, focus_regex(args.focus_keywords),
-                                     None if args.no_news else news_data, news_status, args.news_days or args.days,
-                                     {t[1]: t[0] for t in NEWS_TARGETS}, cap)
-        cap = max(1, args.news_max)
-        html_content = mail_html = render(cap)
-        while len(mail_html.encode("utf-8")) > MAIL_LIMIT and cap > 0:   # 메일이 잘리지 않게 뉴스부터 줄인다
-            cap -= 1
-            mail_html = render(cap)
-        if cap < args.news_max and not args.no_news:
-            logging.info(f"메일 본문 크기 때문에 뉴스를 금융사당 {cap}건으로 줄임 (HTML 파일에는 {args.news_max}건 모두)")
+                                     None if args.no_news else news, news_status, args.news_days or args.days,
+                                     {t[1]: t[0] for t in NEWS_TARGETS}, max(1, args.news_max))
+        html_content = mail_html = render(news_data)
+        if news_data and len(html_content.encode("utf-8")) > MAIL_LIMIT:
+            slim = trim_news(news_data, MAIL_LIMIT - len(render({}).encode("utf-8")))
+            mail_html = render(slim)
+            logging.info(f"메일 본문 크기 때문에 뉴스를 {sum(map(len, news_data.values()))}건 중 "
+                         f"{sum(map(len, slim.values()))}건만 실음 (HTML 파일에는 모두)")
     else:
         html_content = mail_html = _doc(html_content)
 
