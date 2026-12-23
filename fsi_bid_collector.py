@@ -11,7 +11,7 @@ import concurrent.futures
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
 from dataclasses import dataclass
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 from typing import List, Dict
 
 import requests
@@ -1154,6 +1154,215 @@ def collect_g2b(name: str, query: dict, days: int, service_key: str, base: str) 
     return notices, f"나라장터 API: 호출 {calls}회 → 공고 {len(notices)}" + (f" (일부 오류 {len(errors)}건)" if errors else "")
 
 
+# ==========================================
+# 1-5. 금융사별 뉴스 (Google 뉴스 RSS — 인증키 불필요)
+# ==========================================
+@dataclass
+class NewsItem:
+    company: str
+    date_str: str
+    title: str
+    press: str
+    url: str
+    dt: Optional[datetime] = None
+
+
+NEWS_RSS = "https://news.google.com/rss/search"
+# (그룹, 표시명, 검색어, 제목에 반드시 들어가야 하는 이름들)
+NEWS_TARGETS = [
+    (G_KB, "KB금융", "KB금융", ["KB금융"]),
+    (G_KB, "KB국민은행", "KB국민은행", ["KB국민은행", "국민은행"]),
+    (G_KB, "KB국민카드", "KB국민카드", ["KB국민카드", "국민카드"]),
+    (G_KB, "KB증권", "KB증권", ["KB증권"]),
+    (G_KB, "KB손해보험", "KB손해보험", ["KB손해보험", "KB손보"]),
+    (G_KB, "KB라이프", "KB라이프생명", ["KB라이프"]),
+    (G_KB, "KB캐피탈", "KB캐피탈", ["KB캐피탈"]),
+    (G_SH, "신한금융", "신한금융", ["신한금융"]),
+    (G_SH, "신한은행", "신한은행", ["신한은행"]),
+    (G_SH, "신한카드", "신한카드", ["신한카드"]),
+    (G_SH, "신한투자증권", "신한투자증권", ["신한투자증권", "신한투자"]),
+    (G_SH, "신한라이프", "신한라이프", ["신한라이프"]),
+    (G_HN, "하나금융", "하나금융", ["하나금융"]),
+    (G_HN, "하나은행", "하나은행", ["하나은행"]),
+    (G_HN, "하나카드", "하나카드", ["하나카드"]),
+    (G_HN, "하나증권", "하나증권", ["하나증권"]),
+    (G_WR, "우리금융", "우리금융", ["우리금융"]),
+    (G_WR, "우리은행", "우리은행", ["우리은행"]),
+    (G_WR, "우리카드", "우리카드", ["우리카드"]),
+    (G_NH, "NH농협금융", "NH농협금융", ["농협금융"]),
+    (G_NH, "NH농협은행", "NH농협은행", ["농협은행"]),
+    (G_NH, "NH투자증권", "NH투자증권", ["NH투자증권", "NH투자"]),
+    (G_IBK, "IBK기업은행", "IBK기업은행", ["기업은행", "IBK"]),
+    (G_JB, "JB금융", "JB금융", ["JB금융"]),
+    (G_JB, "전북은행", "전북은행", ["전북은행"]),
+    (G_JB, "광주은행", "광주은행", ["광주은행"]),
+    (G_BNK, "BNK금융", "BNK금융", ["BNK금융"]),
+    (G_BNK, "BNK부산은행", "BNK부산은행", ["부산은행"]),
+    (G_BNK, "BNK경남은행", "BNK경남은행", ["경남은행"]),
+    (G_IM, "iM금융", "iM금융", ["iM금융"]),
+    (G_IM, "iM뱅크", "iM뱅크", ["iM뱅크", "아이엠뱅크"]),
+    (G_KDB, "KDB산업은행", "KDB산업은행", ["산업은행", "KDB"]),
+]
+NEWS_SKIP_RE = re.compile(r"\[(인사|부고|부음|포토|사진|게시판|동정)\]|^(인사|부고)\b")
+
+
+def parse_news_rss(xml_text: str, company: str, names: List[str], cutoff: datetime, limit: int) -> List[NewsItem]:
+    """Google 뉴스 RSS → 기사 목록. 제목에 금융사 이름이 있는 기사만, 최신순, 같은 제목은 한 번만."""
+    import xml.etree.ElementTree as ET
+    from email.utils import parsedate_to_datetime
+    root = ET.fromstring(xml_text.encode("utf-8") if isinstance(xml_text, str) else xml_text)
+    out, seen = [], set()
+    for it in root.iter("item"):
+        raw_title = (it.findtext("title") or "").strip()
+        link = (it.findtext("link") or "").strip()
+        press = (it.findtext("source") or "").strip()
+        title = raw_title
+        if press and title.endswith(" - " + press):         # "제목 - 언론사" 꼴에서 언론사 꼬리 제거
+            title = title[: -len(" - " + press)].strip()
+        elif not press and " - " in title:
+            title, press = [x.strip() for x in title.rsplit(" - ", 1)]
+        if not title or not link or NEWS_SKIP_RE.search(title):
+            continue
+        low = title.lower()
+        if names and not any(n.lower() in low for n in names):
+            continue
+        dt = None
+        try:
+            dt = parsedate_to_datetime(it.findtext("pubDate") or "")
+            if dt.tzinfo is not None:                         # 한국 시간으로 맞춘 뒤 tz 정보 제거
+                dt = (dt.astimezone(timezone(timedelta(hours=9)))).replace(tzinfo=None)
+        except Exception:
+            dt = None
+        if dt is None or dt < cutoff:
+            continue
+        key = _title_key(title)[:24]                          # 같은 보도자료를 여러 매체가 받아쓴 경우 정리
+        if key in seen:
+            continue
+        seen.add(key)
+        out.append(NewsItem(company, dt.strftime("%Y-%m-%d"), title, press, link, dt))
+    out.sort(key=lambda n: n.dt, reverse=True)
+    return out[:limit]
+
+
+def collect_news(targets, days: int, limit: int, keywords: List[str], insecure: bool = False):
+    """금융사별 뉴스 수집. 반환: ({표시명: [NewsItem]}, {표시명: 상태})"""
+    cutoff = _cutoff(days)
+    result: Dict[str, List[NewsItem]] = {}
+    status: Dict[str, str] = {}
+
+    def one(target):
+        _, name, query, names = target
+        q = f'"{query}"'
+        if keywords:
+            q += " (" + " OR ".join(keywords) + ")"
+        q += f" when:{max(1, days)}d"
+        r = requests.get(NEWS_RSS, params={"q": q, "hl": "ko", "gl": "KR", "ceid": "KR:ko"},
+                         headers={"User-Agent": UA}, timeout=20, verify=not insecure)
+        r.raise_for_status()
+        return parse_news_rss(r.content, name, names, cutoff, limit)
+
+    with concurrent.futures.ThreadPoolExecutor(max_workers=6) as ex:
+        futs = {ex.submit(one, t): t for t in targets}
+        for fut in concurrent.futures.as_completed(futs):
+            name = futs[fut][1]
+            try:
+                result[name] = fut.result()
+                status[name] = f"뉴스 {len(result[name])}건"
+            except Exception as e:
+                result[name] = []
+                status[name] = f"실패(뉴스): {type(e).__name__}: {str(e)[:100]}"
+                logging.warning(f"[뉴스:{name}] 수집 실패: {type(e).__name__}")
+
+    # 한 기사가 여러 금융사에 걸리면(예: 지주·은행) 목록에서 먼저 나오는 쪽에만 남긴다
+    seen_url, seen_title = set(), set()
+    ordered = {}
+    for t in targets:
+        keep = []
+        for n in result.get(t[1], []):
+            k = _title_key(n.title)[:24]
+            if n.url in seen_url or k in seen_title:
+                continue
+            seen_url.add(n.url); seen_title.add(k); keep.append(n)
+        ordered[t[1]] = keep
+    return ordered, status
+
+
+def build_news_html(news: Dict[str, List[NewsItem]], days: int, colors: Dict[str, str], status: Dict[str, str]) -> str:
+    """리포트 맨 끝에 붙는 금융사별 뉴스 표 (입찰공고 표와 같은 모양)"""
+    html = f"""
+    <div style="font-family: 'Malgun Gothic', '맑은 고딕', sans-serif; font-size: 13px; color: #333; max-width: 850px; margin: 30px auto 0;">
+        <h2 style="color: #1a1a1a; border-bottom: 3px solid #2c3e50; padding-bottom: 10px; margin-bottom: 5px;">금융사별 뉴스</h2>
+        <p style="font-size: 12px; color: #888; margin-bottom: 20px;">기준: 최근 {days}일 이내 | 출처: Google 뉴스</p>
+        <table style="width: 100%; border-collapse: collapse; text-align: left; border-top: 2px solid #333;">
+            <thead>
+                <tr style="background-color: #f8f9fa; border-bottom: 1px solid #ddd;">
+                    <th style="padding: 12px 10px; width: 18%;">금융사</th>
+                    <th style="padding: 12px 10px; width: 15%;">일자</th>
+                    <th style="padding: 12px 10px; width: 67%;">기사</th>
+                </tr>
+            </thead>
+            <tbody>
+    """
+    for company, items in news.items():
+        color = colors.get(company, "#333")
+        if not items:
+            if not status.get(company, "").startswith("실패"):
+                continue                                    # 기사 없는 금융사는 줄을 만들지 않는다
+            html += f"""
+            <tr style="border-bottom: 1px solid #eee;">
+                <td style="padding: 12px 10px; color: {color}; font-weight: bold;">{_html.escape(company)}</td>
+                <td colspan="2" style="padding: 12px 10px; color: #999; text-align: center;">뉴스 수집 실패</td>
+            </tr>
+            """
+            continue
+        for idx, n in enumerate(items):
+            name_cell = f'<span style="color: {color}; font-weight: bold;">{_html.escape(company)}</span>' if idx == 0 else ""
+            press = f' <span style="color: #999; font-size: 12px;">{_html.escape(n.press)}</span>' if n.press else ""
+            html += f"""
+            <tr style="border-bottom: 1px solid #eee;">
+                <td style="padding: 12px 10px; vertical-align: top;">{name_cell}</td>
+                <td style="padding: 12px 10px; color: #555; vertical-align: top;">{_html.escape(n.date_str)}</td>
+                <td style="padding: 12px 10px; vertical-align: top;">
+                    <a href="{_html.escape(n.url, quote=True)}" target="_blank" style="color: #212529; text-decoration: none; font-size: 14px;">{_html.escape(n.title)}</a>{press}
+                </td>
+            </tr>
+            """
+    html += """
+            </tbody>
+        </table>
+    </div>
+    """
+    return html
+
+
+def append_history(path: str, data: Dict[str, List[UnifiedNotice]]) -> int:
+    """지금까지 본 공고를 한 파일에 누적(이미 있는 줄은 건너뜀). 반환: 새로 추가한 건수"""
+    seen = set()
+    exists = os.path.exists(path)
+    if exists:
+        try:
+            with open(path, encoding="utf-8-sig", newline="") as f:
+                for row in csv.reader(f):
+                    if len(row) >= 5:
+                        seen.add((row[1], row[2], row[3]))
+        except Exception:
+            pass
+    added, today = 0, datetime.now().strftime("%Y-%m-%d")
+    with open(path, "a", encoding="utf-8-sig" if not exists else "utf-8", newline="") as f:
+        w = csv.writer(f)
+        if not exists:
+            w.writerow(["수집일", "기관명", "등록일", "공고명", "URL"])
+        for items in data.values():
+            for it in items:
+                k = (it.bank, it.date_str, it.title)
+                if k in seen:
+                    continue
+                seen.add(k); added += 1
+                w.writerow([today, it.bank, it.date_str, it.title, it.url])
+    return added
+
+
+
 def apply_state(data: Dict[str, List[UnifiedNotice]], path: str):
     """이전 실행에서 본 공고를 기록해 두고, 처음 보는 공고만 NEW로 표시 (체크포인트 방식)"""
     import json
@@ -1336,10 +1545,21 @@ def main():
     parser.add_argument("--insecure", action="store_true", help="TLS 인증서 검증 생략(인증서 체인 오류 사이트용)")
     parser.add_argument("--hide-empty", action="store_true", help="공고 0건 기관 행을 리포트에서 제외")
     parser.add_argument("--status", type=str, default=os.path.join(BASE_DIR, "fsi_status.csv"), help="기관별 수집 상태 진단 CSV 경로")
+    parser.add_argument("--no-news", action="store_true", help="금융사별 뉴스 수집 생략")
+    parser.add_argument("--news-days", type=int, default=int(cfg.get("news_days", 0)), help="뉴스 수집 기간(일). 0이면 --days 와 같게")
+    parser.add_argument("--news-max", type=int, default=int(cfg.get("news_max", 5)), help="금융사별 뉴스 최대 건수 (기본 5)")
+    parser.add_argument("--news-keywords", type=str, default=cfg.get("news_keywords", ""),
+                        help="뉴스 주제 키워드(콤마 구분, 예: 클라우드,AI,차세대,전산). 지정 시 해당 주제 기사만")
+    parser.add_argument("--news-csv", type=str, default=os.path.join(BASE_DIR, "fsi_news.csv"), help="뉴스 CSV 경로")
+    parser.add_argument("--history", type=str, default=os.path.join(BASE_DIR, "fsi_history.csv"),
+                        help="공고 누적 기록 CSV 경로 (빈 문자열이면 기록 안 함)")
+    parser.add_argument("--no-retry", action="store_true", help="실패한 기관 재시도 생략")
 
     args = parser.parse_args()
     if cfg.get("hide_empty"):
         args.hide_empty = True
+    if cfg.get("news") is False:
+        args.no_news = True
     if not args.password:                           # 인자·환경변수에 없으면 Windows 자격 증명 관리자에서 조회
         args.password = secret_from_keyring(args.sender)
     if not args.g2b_key:
@@ -1417,6 +1637,29 @@ def main():
     run_selenium_queue(selenium_jobs, args.days, args.selenium_workers, all_data, status,
                        static_fallback=True, insecure=args.insecure)
 
+    # 일시적 오류(접속 끊김·타임아웃)로 실패한 기관은 마지막에 한 번 더 시도
+    if not args.no_retry:
+        retry_jobs = [s for s in primary if status.get(s.name, "").startswith("실패")]
+        if retry_jobs:
+            logging.info(f"실패 {len(retry_jobs)}곳 재시도: {', '.join(s.name for s in retry_jobs)}")
+            before = {s.name: status.get(s.name, "") for s in retry_jobs}
+            if args.engine == "static":
+                for s_ in retry_jobs:
+                    try:
+                        items, raw = collect_static(s_, args.days, args.insecure)
+                        all_data[s_.name] = items
+                        status[s_.name] = f"static: 행 {raw} → 공고 {len(items)}" if raw else "static: 목록 행을 찾지 못함"
+                    except Exception as e:
+                        status[s_.name] = f"실패(static): {type(e).__name__}: {str(e)[:120]}"
+            else:
+                run_selenium_queue(retry_jobs, args.days, min(2, args.selenium_workers), all_data, status,
+                                   static_fallback=True, insecure=args.insecure)
+            for s_ in retry_jobs:
+                if status.get(s_.name, "").startswith("실패"):
+                    status[s_.name] = before[s_.name] + " (재시도도 실패)"
+                else:
+                    status[s_.name] = "재시도 성공 · " + status[s_.name]
+
     # 전용 수집기가 0건일 때만 대체 소스 사용 (예: IBK시스템 전자구매 → IBK시스템 홈페이지 게시판)
     for fb in fallbacks:
         if all_data.get(fb.fallback_for):
@@ -1479,6 +1722,29 @@ def main():
 
     html_content = build_html_content(ordered_data, args.days, colors, failed)
 
+    # 금융사별 뉴스 (리포트 맨 끝)
+    news_data, news_status = {}, {}
+    if not args.no_news:
+        targets = [t for t in NEWS_TARGETS if wanted(t[0], t[1])]
+        news_days = args.news_days or args.days
+        news_kws = [k.strip() for k in args.news_keywords.split(",") if k.strip()]
+        if targets:
+            logging.info(f"금융사별 뉴스 수집 시작 ({len(targets)}곳, 최근 {news_days}일, 금융사당 최대 {args.news_max}건)")
+            news_data, news_status = collect_news(targets, news_days, max(1, args.news_max), news_kws, args.insecure)
+            news_colors = {t[1]: GROUP_COLORS.get(t[0], "#333") for t in targets}
+            n_total = sum(len(v) for v in news_data.values())
+            n_fail = sum(1 for v in news_status.values() if v.startswith("실패"))
+            logging.info(f"뉴스 수집 완료: {n_total}건 (실패 {n_fail}곳)")
+            if n_total or n_fail:
+                html_content += build_news_html(news_data, news_days, news_colors, news_status)
+            with open(args.news_csv, "w", newline="", encoding="utf-8-sig") as f:
+                writer = csv.writer(f)
+                writer.writerow(["금융사", "일자", "제목", "언론사", "URL"])
+                for items in news_data.values():
+                    for n in items:
+                        writer.writerow([n.company, n.date_str, n.title, n.press, n.url])
+            logging.info(f"뉴스 CSV 저장 완료: {args.news_csv}")
+
     with open(args.html, "w", encoding="utf-8") as f:
         f.write(html_content)
     logging.info(f"HTML 저장 완료: {args.html}")
@@ -1491,6 +1757,13 @@ def main():
                 writer.writerow([item.bank, item.date_str, "NEW" if item.is_new else "", item.title, item.url])
     logging.info(f"CSV 저장 완료: {args.csv}")
 
+    if args.history:
+        try:
+            added = append_history(args.history, ordered_data)
+            logging.info(f"누적 기록 저장: {args.history} (신규 {added}건)")
+        except Exception as e:
+            logging.warning(f"누적 기록 저장 실패: {type(e).__name__}")
+
     if args.status:
         url_of = {s.name: s.url for s in SOURCES}
         with open(args.status, "w", newline="", encoding="utf-8-sig") as f:
@@ -1498,6 +1771,8 @@ def main():
             writer.writerow(["기관명", "수집상태", "목록URL"])
             for n in ordered_names:
                 writer.writerow([n, status.get(n, "미실행"), url_of.get(n, "")])
+            for n, st in news_status.items():
+                writer.writerow([f"[뉴스] {n}", st, NEWS_RSS])
         logging.info(f"상태 진단 저장 완료: {args.status} (실패/미검출 {len(failed)}곳)")
 
     total_count = sum(len(v) for v in ordered_data.values())

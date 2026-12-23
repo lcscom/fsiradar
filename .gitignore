@@ -9,3 +9,5 @@ fsi_seen.json
 fsi_config.json
 logs/
 .venv/
+fsi_news.csv
+fsi_history.csv
