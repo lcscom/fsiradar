@@ -1374,12 +1374,14 @@ def apply_state(data: Dict[str, List[UnifiedNotice]], path: str):
         except Exception:
             seen = {}
     first_run, today = not seen, datetime.now().strftime("%Y-%m-%d")
+    before = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
     for items in data.values():
         for it in items:
             key = f"{it.bank}|{it.date_str}|{it.title}"
-            if not first_run:                       # 첫 실행은 기존 기준(오늘·어제) 유지
-                it.is_new = key not in seen
-            seen.setdefault(key, today)
+            if first_run:                           # 첫 실행은 기존 기준(오늘·어제 등록)으로 표시
+                seen.setdefault(key, today if it.is_new else before)
+            else:                                   # 이후에는 '오늘 처음 본 공고'만 NEW (같은 날 다시 돌려도 유지)
+                it.is_new = seen.setdefault(key, today) == today
     limit = (datetime.now() - timedelta(days=180)).strftime("%Y-%m-%d")
     seen = {k: v for k, v in seen.items() if v >= limit}
     with open(path, "w", encoding="utf-8") as f:
@@ -1442,6 +1444,211 @@ def build_html_content(data_dict: Dict[str, List[UnifiedNotice]], days: int, col
     </div>
     """
     return html
+
+
+# ==========================================
+# 2-1. 보기 쉬운 리포트 (기본). 이전 표 형식은 --style classic
+# ==========================================
+FOCUS_DEFAULT = ("서버,하드웨어,HW,스토리지,네트워크,방화벽,백업,클라우드,가상화,컨테이너,쿠버네티스,인프라,데이터센터,전산센터,통신장비,노후장비,"
+                 "망분리,분리망,보안,정보보호,접근제어,취약점,위협,정보유출,DR,DBMS,오라클,VMware,HSM,APT,DLP,GPU,L2,L3,L4,VDI")
+TAG_RULES = [("취소", re.compile(r"취소\s*공고|입찰\s*취소")),
+             ("재공고", re.compile(r"재\s*공고|재\s*입찰")),
+             ("긴급", re.compile(r"긴급")),
+             ("RFI", re.compile(r"정보\s*요청서|RFI", re.I)),
+             ("POC", re.compile(r"POC\s*공고", re.I)),
+             ("사전규격", re.compile(r"사전\s*규격"))]
+TAG_STYLE = {"취소": "#8a8f98", "재공고": "#8a5a00", "긴급": "#c0271d"}
+_FONT = "font-family:'Malgun Gothic','맑은 고딕','Apple SD Gothic Neo',sans-serif"
+MAIL_LIMIT = 95_000      # Gmail은 본문이 약 102KB를 넘으면 뒤를 잘라 '전체 보기' 링크로 바꾼다
+
+
+def focus_regex(words: str):
+    parts = []
+    for w in [x.strip() for x in (words or "").split(",") if x.strip()]:
+        # 영문·숫자 약어는 다른 단어의 일부로 잡히지 않게 (예: DR ≠ ANDROID)
+        parts.append(rf"(?<![A-Za-z0-9]){re.escape(w)}(?![A-Za-z0-9])" if re.fullmatch(r"[A-Za-z0-9]+", w) else re.escape(w))
+    return re.compile("|".join(parts), re.I) if parts else None
+
+
+def tidy_title(title: str) -> Tuple[str, List[str]]:
+    """화면용 제목: '[입찰공고]', '입찰 공고 안내' 같은 상투어를 덜어내고 재공고·취소·긴급은 꼬리표로 뺀다.
+    CSV에는 원래 제목이 그대로 남는다."""
+    tags = [n for n, rx in TAG_RULES if rx.search(title)]
+    if "취소" in tags:
+        tags = ["취소"]
+    t = title
+    word = (r"(?:긴급|재\s*공고|긴급\s*-\s*재\s*공고|취소\s*공고|입찰\s*취소|입찰\s*재?\s*공고|입찰\s*안내|제안\s*공고|입찰|공고|"
+            r"POC\s*공고|사전\s*규격\s*공개)")
+    t = re.sub(rf"[\[(]\s*{word}\s*[\])]", " ", t, flags=re.I)
+    tail = (r"\s*(?:관련\s*)?(?:(?:일반|제한|지명)\s*경쟁\s*)?(?:입찰\s*\(제안\)|입찰|제안)?\s*재?\s*(?:입찰)?\s*공고(?:\s*안내)?\s*$")
+    t2 = re.sub(tail, "", t).strip()
+    if len(re.sub(r"\W", "", t2)) >= 6:                 # 너무 짧아지면 원래 제목 유지
+        t = t2
+    t = re.sub(r"\s+", " ", t).strip()
+    # 제목 전체를 감싼 괄호 한 겹만 제거
+    for a, b in ("「」", "『』", "“”", "()", "''", '""'):
+        if len(t) > 2 and t.startswith(a) and t.endswith(b):
+            depth, inner_ok = 0, True
+            for ch in t[1:-1]:                          # 안쪽 괄호 짝이 맞을 때만 바깥 한 겹을 벗긴다
+                depth += (ch == a) - (ch == b) if a != b else (ch == a)
+                if depth < 0 or (a == b and depth):
+                    inner_ok = False
+                    break
+            if inner_ok and depth == 0:
+                t = t[1:-1].strip()
+    t = t.replace("`", "'")
+    if len(re.sub(r"\W", "", t)) < 4:
+        t = title.strip()
+    return t, tags
+
+
+def _md(date_str: str) -> str:
+    m = re.search(r"(\d{1,2})\D+(\d{1,2})\D*$", date_str or "")
+    return f"{int(m.group(1))}.{int(m.group(2)):02d}" if m else (date_str or "")
+
+
+def merge_for_view(data: Dict[str, List[UnifiedNotice]], group_of: Dict[str, str]):
+    """같은 그룹 안에서 두 게시판에 똑같이 올라온 공고(같은 날짜·같은 정리 제목)는 화면에 한 번만 보인다"""
+    seen, view, merged = set(), {}, 0
+    for bank, items in data.items():
+        keep = []
+        for it in items:
+            t, tags = tidy_title(it.title)
+            digits = re.sub(r"\D", "", it.date_str)
+            k = (group_of.get(bank, bank), digits, re.sub(r"\W", "", t).lower(), tuple(tags))
+            other = (k, bank)
+            if any(prev[0] == k and prev[1] != bank for prev in seen):
+                merged += 1
+                continue
+            seen.add(other)
+            keep.append(it)
+        view[bank] = keep
+    return view, merged
+
+
+def _doc(body: str) -> str:
+    return ('<!DOCTYPE html><html lang="ko"><head><meta charset="utf-8">'
+            '<meta name="viewport" content="width=device-width,initial-scale=1"><title>금융권 입찰공고</title></head>'
+            f'<body style="margin:0;padding:0;background:#fff">{body}</body></html>')
+
+
+def _heading(text: str, note: str = "") -> str:
+    n = f' <span style="font-size:13px;font-weight:normal;color:#6b7280">{note}</span>' if note else ""
+    return (f'<h2 style="font-size:18px;line-height:1.4;color:#111827;margin:32px 0 4px;padding-bottom:8px;'
+            f'border-bottom:2px solid #111827">{text}{n}</h2>')
+
+
+def _bid_rows(items: List[UnifiedNotice], focus) -> str:
+    out = []
+    for it in items:
+        t, tags = tidy_title(it.title)
+        hit = bool(focus and focus.search(it.title)) and "취소" not in tags
+        style = "color:#111827;text-decoration:none"
+        if "취소" in tags:
+            style = "color:#8a8f98;text-decoration:line-through"
+        elif hit:
+            style += ";font-weight:bold"
+        tag_html = "".join(f' <span style="font-size:12px;color:{TAG_STYLE.get(x, "#4b5563")};white-space:nowrap">[{x}]</span>' for x in tags)
+        out.append(f'<tr><td style="width:44px;padding:6px 8px 6px 0;font-size:13px;color:#6b7280;vertical-align:top;white-space:nowrap">{_md(it.date_str)}</td>'
+                   f'<td style="padding:6px 0;font-size:15px;line-height:1.45;vertical-align:top">'
+                   f'<a href="{_html.escape(it.url, quote=True)}" target="_blank" style="{style}">{_html.escape(t)}</a>{tag_html}</td></tr>')
+    return "".join(out)
+
+
+def _bid_block(view: Dict[str, List[UnifiedNotice]], group_of, focus, pick) -> str:
+    """그룹 → 기관 → 공고 순. pick(it)이 참인 공고만."""
+    html, last_group = [], None
+    for bank, items in view.items():
+        rows = sorted([it for it in items if pick(it)], key=lambda x: re.sub(r"\D", "", x.date_str), reverse=True)
+        if not rows:
+            continue
+        g = group_of.get(bank, "기타")
+        if g != last_group:
+            last_group = g
+            html.append(f'<tr><td colspan="2" style="padding:20px 0 2px;font-size:16px;font-weight:bold;color:#111827">'
+                        f'<span style="color:{GROUP_COLORS.get(g, "#555")}">&#9632;</span> {_html.escape(g)}</td></tr>')
+        html.append(f'<tr><td colspan="2" style="padding:10px 0 4px;font-size:13px;color:#374151;border-bottom:1px solid #e5e7eb">'
+                    f'{_html.escape(bank)} <span style="color:#6b7280">{len(rows)}</span></td></tr>')
+        html.append(_bid_rows(rows, focus))
+    return f'<table role="presentation" style="width:100%;border-collapse:collapse">{"".join(html)}</table>' if html else ""
+
+
+def _news_block(news: Dict[str, List[NewsItem]], news_status: Dict[str, str], days: int, group_of: Dict[str, str], cap: int) -> str:
+    rows, last_group = [], None
+    for company, items in news.items():
+        items = items[:cap]
+        if not items:
+            continue
+        g = group_of.get(company, "기타")
+        if g != last_group:
+            last_group = g
+            rows.append(f'<tr><td colspan="2" style="padding:20px 0 2px;font-size:16px;font-weight:bold;color:#111827">'
+                        f'<span style="color:{GROUP_COLORS.get(g, "#555")}">&#9632;</span> {_html.escape(g)}</td></tr>')
+        rows.append(f'<tr><td colspan="2" style="padding:10px 0 4px;font-size:13px;color:#374151;border-bottom:1px solid #e5e7eb">{_html.escape(company)}</td></tr>')
+        for n in items:
+            press = f' <span style="font-size:12px;color:#6b7280">{_html.escape(n.press)}</span>' if n.press else ""
+            rows.append(f'<tr><td style="width:44px;padding:5px 8px 5px 0;font-size:13px;color:#6b7280;vertical-align:top">{_md(n.date_str)}</td>'
+                        f'<td style="padding:5px 0;font-size:14px;line-height:1.45"><a href="{_html.escape(n.url, quote=True)}" target="_blank" '
+                        f'style="color:#111827;text-decoration:none">{_html.escape(n.title)}</a>{press}</td></tr>')
+    bad = [c for c, st in news_status.items() if st.startswith("실패")]
+    if not rows and not bad:
+        return ""
+    html = _heading("금융사별 뉴스", f"최근 {days}일")
+    if rows:
+        html += f'<table role="presentation" style="width:100%;border-collapse:collapse">{"".join(rows)}</table>'
+    if bad:
+        html += (f'<p style="font-size:13px;line-height:1.6;color:#6b7280;margin:12px 0 0">뉴스를 가져오지 못한 곳: '
+                 f'{_html.escape(", ".join(bad))}</p>')
+    return html
+
+
+def build_easy_report(view: Dict[str, List[UnifiedNotice]], days: int, group_of: Dict[str, str], failed: Dict[str, str],
+                      url_of: Dict[str, str], focus, news=None, news_status=None, news_days: int = 0,
+                      news_group: Dict[str, str] = None, news_cap: int = 5) -> str:
+    now = datetime.now()
+    every = [it for v in view.values() for it in v]
+    n_new = sum(1 for it in every if it.is_new)
+    n_focus = sum(1 for it in every if focus and focus.search(it.title) and "취소" not in tidy_title(it.title)[1])
+    counts: Dict[str, int] = {}
+    for bank, v in view.items():
+        if v:
+            counts[group_of.get(bank, "기타")] = counts.get(group_of.get(bank, "기타"), 0) + len(v)
+
+    h = [f'<div style="{_FONT};max-width:720px;margin:0 auto;padding:20px 16px 40px;color:#111827">']
+    h.append(f'<h1 style="font-size:22px;line-height:1.35;margin:0 0 4px">금융권 입찰공고</h1>'
+             f'<p style="font-size:13px;color:#6b7280;margin:0 0 16px">{now:%Y-%m-%d %H:%M} 수집, 최근 {days}일</p>')
+    cell = ('<td style="width:33%;padding:12px 8px 12px 0;vertical-align:top"><div style="font-size:26px;line-height:1.2;font-weight:bold;color:{c}">{n}</div>'
+            '<div style="font-size:13px;color:#4b5563">{t}</div></td>')
+    h.append('<table role="presentation" style="width:100%;border-collapse:collapse;border-top:1px solid #d1d5db;border-bottom:1px solid #d1d5db"><tr>'
+             + cell.format(n=n_new, t="새 공고", c="#c0271d" if n_new else "#111827")
+             + cell.format(n=len(every), t="전체 공고", c="#111827")
+             + cell.format(n=n_focus, t="인프라·보안 관련", c="#111827") + '</tr></table>')
+    if counts:
+        h.append('<p style="font-size:14px;line-height:1.7;color:#374151;margin:12px 0 0">'
+                 + ", ".join(f'<span style="white-space:nowrap">{_html.escape(g)} <b>{n}</b></span>' for g, n in counts.items()) + '</p>')
+    if n_focus:
+        h.append('<p style="font-size:13px;color:#6b7280;margin:6px 0 0">굵은 제목은 인프라·보안 관련 공고입니다.</p>')
+
+    h.append(_heading("새 공고", f"{n_new}건"))
+    h.append(_bid_block(view, group_of, focus, lambda it: it.is_new)
+             or '<p style="font-size:14px;color:#4b5563;margin:12px 0 0">새로 올라온 공고가 없습니다.</p>')
+    if len(every) > n_new:
+        h.append(_heading("이전에 올라온 공고", f"{len(every) - n_new}건"))
+        h.append(_bid_block(view, group_of, focus, lambda it: not it.is_new))
+
+    empty = [b for b, v in view.items() if not v and b not in failed]
+    if failed:
+        links = ", ".join((f'<a href="{_html.escape(url_of[b], quote=True)}" target="_blank" style="color:#1d4ed8">{_html.escape(b)}</a>'
+                           if url_of.get(b) else _html.escape(b)) for b in view if b in failed and not view[b])
+        if links:
+            h.append(_heading("직접 확인할 곳"))
+            h.append(f'<p style="font-size:14px;line-height:1.7;color:#374151;margin:8px 0 0">자동 수집에 실패했습니다. 누르면 공고 페이지가 열립니다.<br>{links}</p>')
+    if empty:
+        h.append(f'<p style="font-size:13px;line-height:1.7;color:#6b7280;margin:16px 0 0">기간 내 공고 없음 {len(empty)}곳: {_html.escape(", ".join(empty))}</p>')
+    if news is not None:
+        h.append(_news_block(news, news_status or {}, news_days or days, news_group or {}, news_cap))
+    h.append('</div>')
+    return _doc("".join(h))
 
 
 def send_gmail(html_content: str, sender_email: str, app_password: str, receiver_arg: str, subject: str,
@@ -1537,7 +1744,7 @@ def main():
     parser.add_argument("--g2b-base", type=str, default=G2B_BASE, help="나라장터 API Base URL")
     parser.add_argument("--keywords", type=str, default=cfg.get("keywords", ""),
                         help="관심 키워드(콤마 구분). 지정 시 제목에 하나라도 포함된 공고만 리포트에 남김")
-    parser.add_argument("--state", type=str, default=cfg.get("state", ""),
+    parser.add_argument("--state", type=str, default=cfg.get("state", os.path.join(BASE_DIR, "fsi_seen.json")),
                         help="이전 실행 기록 파일(JSON). 지정 시 처음 보는 공고만 NEW 표시")
     parser.add_argument("--headed", action="store_true", help="Chrome 창을 띄워 실행(헤드리스 차단 사이트 대응)")
     parser.add_argument("--debug-dir", type=str, default=os.path.join(BASE_DIR, "fsi_debug"),
@@ -1554,6 +1761,10 @@ def main():
     parser.add_argument("--history", type=str, default=os.path.join(BASE_DIR, "fsi_history.csv"),
                         help="공고 누적 기록 CSV 경로 (빈 문자열이면 기록 안 함)")
     parser.add_argument("--no-retry", action="store_true", help="실패한 기관 재시도 생략")
+    parser.add_argument("--style", choices=["easy", "classic"], default=cfg.get("style", "easy"),
+                        help="easy(기본): 새 공고 먼저, 그룹별로 묶은 리포트 / classic: 이전의 3열 표")
+    parser.add_argument("--focus-keywords", type=str, default=cfg.get("focus_keywords", FOCUS_DEFAULT),
+                        help="굵게 표시할 관심 키워드(콤마 구분). 기본은 인프라·보안")
 
     args = parser.parse_args()
     if cfg.get("hide_empty"):
@@ -1735,7 +1946,7 @@ def main():
             n_total = sum(len(v) for v in news_data.values())
             n_fail = sum(1 for v in news_status.values() if v.startswith("실패"))
             logging.info(f"뉴스 수집 완료: {n_total}건 (실패 {n_fail}곳)")
-            if n_total or n_fail:
+            if args.style == "classic" and (n_total or n_fail):
                 html_content += build_news_html(news_data, news_days, news_colors, news_status)
             with open(args.news_csv, "w", newline="", encoding="utf-8-sig") as f:
                 writer = csv.writer(f)
@@ -1744,6 +1955,32 @@ def main():
                     for n in items:
                         writer.writerow([n.company, n.date_str, n.title, n.press, n.url])
             logging.info(f"뉴스 CSV 저장 완료: {args.news_csv}")
+
+    total_count = sum(len(v) for v in ordered_data.values())
+    mail_html = html_content
+    if args.style == "easy":
+        group_of = {s_.name: s_.group for s_ in primary}
+        group_of.update({n: g for g, n, _ in legacy})
+        group_of.update({n: g for n, g, _ in g2b_orgs})
+        page_of = {s_.name: s_.url for s_ in SOURCES}
+        view, merged = merge_for_view(ordered_data, group_of)
+        total_count -= merged
+        if merged:
+            logging.info(f"같은 그룹 두 게시판에 겹쳐 올라온 공고 {merged}건은 리포트에서 한 번만 표시 (CSV에는 모두 저장)")
+
+        def render(cap):
+            return build_easy_report(view, args.days, group_of, failed, page_of, focus_regex(args.focus_keywords),
+                                     None if args.no_news else news_data, news_status, args.news_days or args.days,
+                                     {t[1]: t[0] for t in NEWS_TARGETS}, cap)
+        cap = max(1, args.news_max)
+        html_content = mail_html = render(cap)
+        while len(mail_html.encode("utf-8")) > MAIL_LIMIT and cap > 0:   # 메일이 잘리지 않게 뉴스부터 줄인다
+            cap -= 1
+            mail_html = render(cap)
+        if cap < args.news_max and not args.no_news:
+            logging.info(f"메일 본문 크기 때문에 뉴스를 금융사당 {cap}건으로 줄임 (HTML 파일에는 {args.news_max}건 모두)")
+    else:
+        html_content = mail_html = _doc(html_content)
 
     with open(args.html, "w", encoding="utf-8") as f:
         f.write(html_content)
@@ -1775,7 +2012,6 @@ def main():
                 writer.writerow([f"[뉴스] {n}", st, NEWS_RSS])
         logging.info(f"상태 진단 저장 완료: {args.status} (실패/미검출 {len(failed)}곳)")
 
-    total_count = sum(len(v) for v in ordered_data.values())
     elapsed = round(time.time() - start_time, 2)
     logging.info(f"수집 완료: {len(ordered_names)}개 기관, 총 {total_count}건 (소요시간: {elapsed}초)")
 
@@ -1786,7 +2022,7 @@ def main():
         else:
             today_str = datetime.now().strftime("%Y-%m-%d")
             subject = f"[금융권 입찰공고] {today_str} 수집 리포트 (총 {total_count}건)"
-            if not send_gmail(html_content, args.sender, args.password, args.receiver, subject, args.to):
+            if not send_gmail(mail_html, args.sender, args.password, args.receiver, subject, args.to):
                 sys.exit(3)
 
 if __name__ == "__main__":
