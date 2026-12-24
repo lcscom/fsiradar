@@ -1000,6 +1000,7 @@ def _new_driver():
 BID_MENUS = ["입찰공고", "입찰정보", "입찰안내", "입찰/제안", "구매공고", "사업공고", "제안공고", "입찰"]
 MENU_HINTS = ["입찰공고", "입찰정보", "입찰안내", "입찰/제안", "구매공고", "사업공고", "제안공고", "입찰", "공고", "공지사항"]
 DEBUG = {"dir": ""}
+logging.getLogger("urllib3.connectionpool").setLevel(logging.ERROR)   # Chrome을 끊을 때 나오는 재시도 경고 숨김
 RUN = {"deadline": 0.0}            # 전체 실행 마감 시각(0이면 제한 없음)
 SOURCE_BUDGET = 100                # 기관 하나에 쓰는 최대 시간(초). 넘으면 읽은 데까지만 쓴다
 LIVE_DRIVERS: list = []
@@ -1009,18 +1010,27 @@ def _time_left() -> float:
     return RUN["deadline"] - time.time() if RUN["deadline"] else 1e9
 
 
+SOURCE_HARD_LIMIT = 150            # 이 시간이 지나도 안 끝나면 그 Chrome을 강제로 끊고 다음 기관으로 넘어간다
+HUNG: set = set()                  # 응답이 없어 끊은 기관
+
+
+def _kill_driver(d):
+    """이 실행이 띄운 chromedriver와 그 자식 Chrome만 끝낸다"""
+    import subprocess
+    try:
+        pid = str(d.service.process.pid)
+        if os.name == "nt":
+            subprocess.run(["taskkill", "/PID", pid, "/T", "/F"], capture_output=True, timeout=15)
+        else:
+            subprocess.run(["pkill", "-9", "-P", pid], capture_output=True, timeout=15)
+            d.service.process.kill()
+    except Exception:
+        pass
+
+
 def _kill_drivers():
-    """응답 없는 Chrome 정리: 이 실행이 띄운 chromedriver와 그 자식만 끝낸다"""
     for d in list(LIVE_DRIVERS):
-        try:
-            pid = d.service.process.pid
-            if os.name == "nt":
-                import subprocess
-                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=15)
-            else:
-                d.service.process.kill()
-        except Exception:
-            pass
+        _kill_driver(d)
     LIVE_DRIVERS.clear()
 
 
@@ -1280,17 +1290,32 @@ def run_selenium_queue(jobs: List[Source], days: int, workers: int, results: dic
                 except queue.Empty:
                     return
                 items, raw, note = [], 0, ""
+
+                def cut(d=driver, name=s.name):
+                    HUNG.add(name)
+                    logging.warning(f"[{name}] {SOURCE_HARD_LIMIT}초 동안 끝나지 않아 끊고 다음 기관으로 넘어갑니다.")
+                    _kill_driver(d)
+                timer = threading.Timer(SOURCE_HARD_LIMIT, cut)
+                timer.daemon = True
+                timer.start()
                 try:
                     items, raw = collect_selenium(driver, s, days)
+                    timer.cancel()
+                    if s.name in HUNG:            # 수집 함수가 오류를 삼켰어도 끊긴 Chrome은 새로 띄운다
+                        raise TimeoutError("응답 없음")
                     note = "selenium"
                 except Exception as e:
-                    note = f"selenium 실패({type(e).__name__})"
+                    note = "selenium 실패(응답 없음)" if s.name in HUNG else f"selenium 실패({type(e).__name__})"
                     try:                          # 세션이 죽었으면 Chrome 재기동
                         driver.title
                     except Exception:
                         try: driver.quit()
                         except Exception: pass
+                        if driver in LIVE_DRIVERS:
+                            LIVE_DRIVERS.remove(driver)
                         driver = _new_driver()
+                finally:
+                    timer.cancel()
                 if raw == 0 and static_fallback and s.name not in REUSED:  # 렌더링에서 못 읽으면 requests로 한 번 더
                     try:
                         items, raw = collect_static(s, days, insecure)
@@ -2450,8 +2475,8 @@ def run():
 
     # 일시적 오류(접속 끊김·타임아웃)로 실패한 기관은 마지막에 한 번 더 시도
     if not args.no_retry:
-        retry_jobs = [original[s.name] for s in primary if status.get(s.name, "").startswith("실패")
-                      or (s.name in known and "찾지 못함" in status.get(s.name, ""))]
+        retry_jobs = [original[s.name] for s in primary if s.name not in HUNG and (status.get(s.name, "").startswith("실패")
+                      or (s.name in known and "찾지 못함" in status.get(s.name, "")))]
         if retry_jobs and _time_left() > 60:
             REUSED.clear()
             logging.info(f"실패 {len(retry_jobs)}곳 재시도: {', '.join(s.name for s in retry_jobs)}")
