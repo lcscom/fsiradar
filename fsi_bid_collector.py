@@ -837,9 +837,9 @@ def parse_generic(html_text: str, base_url: str, prefer_re=None) -> List[Tuple[O
 
 def _http_get(session: requests.Session, url: str, insecure: bool) -> str:
     last = None
-    for attempt in range(3):
+    for attempt in range(2):
         try:
-            r = session.get(url, timeout=15, verify=not insecure)
+            r = session.get(url, timeout=(5, 10), verify=not insecure)
             r.raise_for_status()
             if not r.encoding or r.encoding.lower() in ("iso-8859-1", "ascii"):
                 r.encoding = r.apparent_encoding or "utf-8"
@@ -981,7 +981,7 @@ def _new_driver():
     else:
         driver = webdriver.Chrome(options=options)             # 4) Selenium Manager
     LIVE_DRIVERS.append(driver)
-    driver.set_page_load_timeout(45)
+    driver.set_page_load_timeout(25)
     try: driver.set_script_timeout(15)
     except Exception: pass
     try:
@@ -1005,7 +1005,7 @@ MENU_HINTS = ["입찰공고", "입찰정보", "입찰안내", "입찰/제안", "
 DEBUG = {"dir": ""}
 logging.getLogger("urllib3.connectionpool").setLevel(logging.ERROR)   # Chrome을 끊을 때 나오는 재시도 경고 숨김
 RUN = {"deadline": 0.0}            # 전체 실행 마감 시각(0이면 제한 없음)
-SOURCE_BUDGET = 100                # 기관 하나에 쓰는 최대 시간(초). 넘으면 읽은 데까지만 쓴다
+SOURCE_BUDGET = 45                # 기관 하나에 쓰는 최대 시간(초). 넘으면 읽은 데까지만 쓴다
 LIVE_DRIVERS: list = []
 
 
@@ -1013,8 +1013,27 @@ def _time_left() -> float:
     return RUN["deadline"] - time.time() if RUN["deadline"] else 1e9
 
 
-SOURCE_HARD_LIMIT = 150            # 이 시간이 지나도 안 끝나면 그 Chrome을 강제로 끊고 다음 기관으로 넘어간다
+SOURCE_HARD_LIMIT = 60             # 이 시간이 지나도 안 끝나면 기다리지 않고 버린 뒤 다음 기관으로 넘어간다
 HUNG: set = set()                  # 응답이 없어 끊은 기관
+
+
+def _bounded(fn, seconds: float):
+    """fn을 최대 seconds초만 기다린다. 넘으면 TimeoutError를 내고, 돌던 작업은 버린다(뒤에서 끝나도 결과를 쓰지 않음)"""
+    box: dict = {}
+
+    def go():
+        try:
+            box["ok"] = fn()
+        except BaseException as e:
+            box["err"] = e
+    t = threading.Thread(target=go, daemon=True)
+    t.start()
+    t.join(seconds)
+    if "ok" in box:
+        return box["ok"]
+    if "err" in box:
+        raise box["err"]
+    raise TimeoutError(f"{seconds:.0f}초 안에 끝나지 않음")
 
 
 def _kill_driver(d):
@@ -1378,6 +1397,7 @@ def run_selenium_queue(jobs: List[Source], days: int, workers: int, results: dic
                 results[s.name] = []
                 status[s.name] = f"실패(static, Selenium 미설치): {type(e).__name__}"
         return
+    done: List[str] = []
     q: "queue.Queue[Source]" = queue.Queue()
     for s in jobs:
         q.put(s)
@@ -1386,46 +1406,42 @@ def run_selenium_queue(jobs: List[Source], days: int, workers: int, results: dic
         driver = None
         try:
             try:
-                driver = _new_driver()
+                driver = _bounded(_new_driver, 90)
             except Exception as e1:               # 1회 재시도 (동시 기동 경합/일시 오류)
                 logging.warning(f"Chrome 기동 재시도: {type(e1).__name__}: {str(e1)[:150]}")
                 time.sleep(3)
-                driver = _new_driver()
+                driver = _bounded(_new_driver, 90)
             while _time_left() > 0:
                 try:
                     s = q.get_nowait()
                 except queue.Empty:
                     return
                 items, raw, note = [], 0, ""
-
-                def cut(d=driver, name=s.name):
-                    HUNG.add(name)
-                    logging.warning(f"[{name}] {SOURCE_HARD_LIMIT}초 동안 끝나지 않아 끊고 다음 기관으로 넘어갑니다.")
-                    _kill_driver(d)
-                timer = threading.Timer(SOURCE_HARD_LIMIT, cut)
-                timer.daemon = True
-                timer.start()
                 try:
-                    items, raw = collect_selenium(driver, s, days)
-                    timer.cancel()
-                    if s.name in HUNG:            # 수집 함수가 오류를 삼켰어도 끊긴 Chrome은 새로 띄운다
-                        raise TimeoutError("응답 없음")
+                    items, raw = _bounded(lambda d=driver, x=s: collect_selenium(d, x, days), min(SOURCE_HARD_LIMIT, max(1, _time_left())))
                     note = "selenium"
+                except TimeoutError:
+                    HUNG.add(s.name)
+                    logging.warning(f"[{s.name}] {SOURCE_HARD_LIMIT}초 안에 끝나지 않아 건너뜁니다.")
+                    note = "selenium 실패(시간 초과로 건너뜀)"
+                    if driver in LIVE_DRIVERS:
+                        LIVE_DRIVERS.remove(driver)
+                    threading.Thread(target=_kill_driver, args=(driver,), daemon=True).start()   # 정리는 뒤에서, 기다리지 않는다
+                    driver = None
+                    driver = _bounded(_new_driver, 60)
                 except Exception as e:
-                    note = "selenium 실패(응답 없음)" if s.name in HUNG else f"selenium 실패({type(e).__name__})"
+                    note = f"selenium 실패({type(e).__name__})"
                     try:                          # 세션이 죽었으면 Chrome 재기동
-                        driver.title
+                        _bounded(lambda d=driver: d.title, 5)
                     except Exception:
-                        try: driver.quit()
-                        except Exception: pass
                         if driver in LIVE_DRIVERS:
                             LIVE_DRIVERS.remove(driver)
-                        driver = _new_driver()
-                finally:
-                    timer.cancel()
-                if raw == 0 and static_fallback and s.name not in REUSED and s.name not in EMPTY and not s.title_css:  # 렌더링에서 못 읽으면 requests로 한 번 더
+                        threading.Thread(target=_kill_driver, args=(driver,), daemon=True).start()
+                        driver = None
+                        driver = _bounded(_new_driver, 60)
+                if raw == 0 and static_fallback and s.name not in HUNG and s.name not in REUSED and s.name not in EMPTY and not s.title_css:  # 렌더링에서 못 읽으면 requests로 한 번 더
                     try:
-                        items, raw = collect_static(s, days, insecure)
+                        items, raw = _bounded(lambda x=s: collect_static(x, days, insecure), 25)
                         note += " → static 재시도"
                     except Exception as e:
                         note += f" → static 실패({type(e).__name__})"
@@ -1439,13 +1455,14 @@ def run_selenium_queue(jobs: List[Source], days: int, workers: int, results: dic
                 else:
                     status[s.name] = (f"{note}: 빈 게시판 (등록된 공고 0건)" if s.name in EMPTY else
                                       f"{note}: 목록 행을 찾지 못함" + (f" (사유: {REASON[s.name]})" if s.name in REASON else ""))
-                logging.info(f"[{s.name}] 완료 (읽은 행 {raw}, 기간 내 {RECENT.get(s.name, 0)} → 공고 {len(items)}건) - {note}")
+                done.append(s.name)
+                logging.info(f"({len(done)}/{len(jobs)}) [{s.name}] 완료 (읽은 행 {raw}, 기간 내 {RECENT.get(s.name, 0)} → 공고 {len(items)}건) - {note}")
         except Exception as e:
             logging.error(f"Selenium 드라이버 기동 실패(→ requests로 대체 수집): {str(e)[:300]}")
         finally:
             if driver:
-                try: driver.quit()
-                except Exception: pass
+                try: _bounded(driver.quit, 10)
+                except Exception: _kill_driver(driver)
                 if driver in LIVE_DRIVERS:
                     LIVE_DRIVERS.remove(driver)
             while _time_left() > 0:   # 드라이버 기동 실패 시 남은 작업 상태 기록
@@ -1454,7 +1471,7 @@ def run_selenium_queue(jobs: List[Source], days: int, workers: int, results: dic
                 except queue.Empty:
                     break
                 try:
-                    items, raw = collect_static(s, days, insecure)
+                    items, raw = _bounded(lambda x=s: collect_static(x, days, insecure), 25)
                     results[s.name] = items
                     status[s.name] = (f"static(Chrome 기동 실패): 행 {raw} → 공고 {len(items)}" if raw
                                       else "실패: Chrome 기동 실패 + static 목록 없음")
@@ -1526,9 +1543,11 @@ def collect_g2b(name: str, query: dict, days: int, service_key: str, base: str) 
                           "inqryBgnDt": win_start.strftime("%Y%m%d%H%M"), "inqryEndDt": win_end.strftime("%Y%m%d%H%M")}
                 params.update(query)
                 try:
+                    if RUN.get("g2b_end") and time.time() > RUN["g2b_end"]:
+                        raise RuntimeError("시간 상한을 넘겨 건너뜀")
                     for attempt in range(2):           # 일시 오류는 한 번 더
                         try:
-                            r = session.get(f"{base.rstrip('/')}/{op}", params=params, timeout=20)
+                            r = session.get(f"{base.rstrip('/')}/{op}", params=params, timeout=(5, 12))
                             if r.status_code < 500 or attempt:
                                 break
                         except requests.exceptions.RequestException:
@@ -1676,9 +1695,12 @@ def parse_news_rss(xml_text: str, company: str, names: List[str], cutoff: dateti
     return out[:limit]
 
 
+NEWS_BUDGET, G2B_BUDGET = 150, 150        # 뉴스·나라장터에 쓰는 최대 시간(초)
+
+
 def _news_get(q: str, insecure: bool = False):
     return requests.get(NEWS_RSS, params={"q": q, "hl": "ko", "gl": "KR", "ceid": "KR:ko"},
-                        headers={"User-Agent": UA}, timeout=20, verify=not insecure)
+                        headers={"User-Agent": UA}, timeout=(5, 12), verify=not insecure)
 
 
 def collect_news(targets, days: int, limit: int, keywords: List[str], insecure: bool = False):
@@ -1687,13 +1709,17 @@ def collect_news(targets, days: int, limit: int, keywords: List[str], insecure: 
     result: Dict[str, List[NewsItem]] = {}
     status: Dict[str, str] = {}
 
+    end = time.time() + NEWS_BUDGET
+
     def one(target):
         _, name, query, names = target
         q = f'"{query}"'
         if keywords:
             q += " (" + " OR ".join(keywords) + ")"
         q += f" when:{max(1, days)}d"
-        for wait in (0, 8, 20, 40):                  # 429(요청 과다)면 쉬었다가 다시
+        for wait in (0, 6, 15):                      # 429(요청 과다)면 쉬었다가 다시. 전체 시간을 넘기면 남은 뉴스는 건너뛴다
+            if time.time() + wait > end:
+                raise TimeoutError("뉴스 시간 상한")
             time.sleep(wait or 0.4)
             r = _news_get(q, insecure)
             if r.status_code != 429:
@@ -2476,7 +2502,7 @@ def run():
     parser.add_argument("--focus-keywords", type=str, default=cfg.get("focus_keywords", FOCUS_DEFAULT),
                         help="굵게 표시할 관심 키워드(콤마 구분). 기본은 인프라·보안")
 
-    parser.add_argument("--max-minutes", type=int, default=int(cfg.get("max_minutes", 25)),
+    parser.add_argument("--max-minutes", type=int, default=int(cfg.get("max_minutes", 12)),
                         help="홈페이지 수집 시간 상한(분). 넘으면 모은 데까지로 리포트를 만든다. 0이면 제한 없음")
     parser.add_argument("--no-deadline", action="store_true", help="공고 본문에서 마감일 찾기 생략")
     parser.add_argument("--force", action="store_true", help="오늘 이미 메일을 보냈어도 다시 보냄")
@@ -2552,7 +2578,7 @@ def run():
     with concurrent.futures.ThreadPoolExecutor(max_workers=max(1, args.workers)) as executor:
         futures = {}
         for g, n, f in legacy:
-            futures[executor.submit(f, args.days)] = ("legacy", n)
+            futures[executor.submit(_bounded, lambda f=f: f(args.days), 90)] = ("legacy", n)
         for s in primary:
             if args.engine == "selenium" or (s.mode == "selenium" and args.engine == "auto"):
                 selenium_jobs.append(s)
@@ -2591,13 +2617,15 @@ def run():
                     status[src.name] = f"실패(static): {type(e).__name__}: {str(e)[:120]}"
                     logging.warning(f"[{src.name}] 수집 실패: {type(e).__name__}")
 
+    # 지난번에 실패한 곳을 먼저 돌린다 → 느린 사이트가 맨 끝에 남아 전체를 붙잡지 않는다
+    selenium_jobs.sort(key=lambda x: -int((cache.get("sources") or {}).get(x.name, {}).get("fail", 0) or 0))
     run_selenium_queue(selenium_jobs, args.days, args.selenium_workers, all_data, status,
                        static_fallback=True, insecure=args.insecure)
 
     # 일시적 오류(접속 끊김·타임아웃)로 실패한 기관은 마지막에 한 번 더 시도
     if not args.no_retry:
         retry_jobs = [original[s.name] for s in primary if s.name not in HUNG and (status.get(s.name, "").startswith("실패")
-                      or (s.name in known and "찾지 못함" in status.get(s.name, "")))]
+                      and not re.search(r"Timeout|HTTPError|사유", status.get(s.name, "")) or (s.name in known and "찾지 못함" in status.get(s.name, "")))]
         if retry_jobs and _time_left() > 60:
             REUSED.clear()
             logging.info(f"실패 {len(retry_jobs)}곳 재시도: {', '.join(s.name for s in retry_jobs)}")
@@ -2639,6 +2667,7 @@ def run():
         g2b_orgs.append((f"{extra}(나라장터)", "나라장터", {"dminsttNm": extra}))
     if args.g2b_key and g2b_orgs:
         first, rest = g2b_orgs[0], g2b_orgs[1:]
+        RUN["g2b_end"] = time.time() + G2B_BUDGET
         try:
             all_data[first[0]], status[first[0]] = collect_g2b(first[0], first[2], args.days, args.g2b_key, args.g2b_base)
         except Exception as e:
