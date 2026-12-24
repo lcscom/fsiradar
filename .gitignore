@@ -11,3 +11,6 @@ logs/
 .venv/
 fsi_news.csv
 fsi_history.csv
+fsi_cache.json
+fsi.lock
+*.tmp*

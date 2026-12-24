@@ -16,6 +16,31 @@ KEYRING_SERVICE = "fsiradar"
 EMAIL_RE = re.compile(r"^[^@\s,]+@[^@\s,]+\.[^@\s,]+$")
 
 
+# 예약 시각에 PC가 꺼져 있었으면 켜진 뒤 실행, 배터리에서도 실행, 2시간 넘으면 종료, 중복 실행 안 함.
+# 값은 환경변수로 넘겨 경로의 공백·따옴표 문제를 피한다.
+PS_REGISTER = r"""
+$ErrorActionPreference = 'Stop'
+$a = New-ScheduledTaskAction -Execute ('"' + $env:FSI_BAT + '"') -WorkingDirectory $env:FSI_DIR
+$t = New-ScheduledTaskTrigger -Weekly -DaysOfWeek Monday,Tuesday,Wednesday,Thursday,Friday -At $env:FSI_TIME
+$s = New-ScheduledTaskSettingsSet -StartWhenAvailable -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit (New-TimeSpan -Hours 2)
+Register-ScheduledTask -TaskName $env:FSI_TASK -Action $a -Trigger $t -Settings $s -Force | Out-Null
+"""
+
+
+def register_task(when):
+    """작업 스케줄러 등록. PowerShell이 막힌 PC에서는 schtasks로 대신한다. 반환: (성공, 안내문)"""
+    env = dict(os.environ, FSI_BAT=RUN_BAT, FSI_DIR=BASE_DIR, FSI_TIME=when, FSI_TASK=TASK_NAME)
+    try:
+        r = subprocess.run(["powershell", "-NoProfile", "-Command", PS_REGISTER], env=env, capture_output=True, timeout=60)
+        if r.returncode == 0:
+            return True, "PC가 꺼져 있었으면 켜고 로그인한 뒤 실행됩니다"
+    except (OSError, subprocess.SubprocessError):
+        pass
+    r = subprocess.run(["schtasks", "/Create", "/F", "/SC", "WEEKLY", "/D", "MON,TUE,WED,THU,FRI", "/ST", when,
+                        "/TN", TASK_NAME, "/TR", f'"{RUN_BAT}"'], capture_output=True, text=True, encoding="cp949", errors="replace")
+    return r.returncode == 0, ("PC가 켜져 있고 로그인된 상태에서만 실행됩니다" if r.returncode == 0 else (r.stderr or r.stdout).strip())
+
+
 def ask(prompt, default=""):
     v = input(f"{prompt}" + (f" [{default}]" if default else "") + ": ").strip()
     return v or default
@@ -90,14 +115,12 @@ def main():
     print(f"\n[완료] 설정 저장: {CONFIG_PATH} (비밀번호는 Windows 자격 증명 관리자에 저장)")
 
     if os.name == "nt":
-        cmd = ["schtasks", "/Create", "/F", "/SC", "WEEKLY", "/D", "MON,TUE,WED,THU,FRI", "/ST", when, "/TN", TASK_NAME, "/TR", f'"{RUN_BAT}"']
-        r = subprocess.run(cmd, capture_output=True, text=True, encoding="cp949", errors="replace")
-        if r.returncode == 0:
-            print(f"[완료] 작업 스케줄러 등록: '{TASK_NAME}' - 평일 {when} (토·일·공휴일 제외)")
-            print("       (PC가 켜져 있고 이 계정으로 로그인된 상태에서 실행됩니다)")
-        else:
-            print(f"[오류] 작업 스케줄러 등록 실패: {(r.stderr or r.stdout).strip()}")
+        ok, note = register_task(when)
+        if not ok:
+            print(f"[오류] 작업 스케줄러 등록 실패: {note}")
             return 1
+        print(f"[완료] 작업 스케줄러 등록: '{TASK_NAME}' - 평일 {when} (토·일·공휴일 제외)")
+        print(f"       ({note})")
     else:
         print("[안내] Windows가 아니어서 작업 스케줄러 등록은 건너뜁니다.")
 

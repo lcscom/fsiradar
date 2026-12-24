@@ -2,7 +2,11 @@
 # -*- coding: utf-8 -*-
 
 import argparse
+import io
+import json
 import re
+import socket
+import traceback
 import time
 import csv
 import logging
@@ -10,7 +14,7 @@ import smtplib
 import concurrent.futures
 from email.mime.text import MIMEText
 from email.mime.multipart import MIMEMultipart
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from typing import List, Dict
 
@@ -45,6 +49,7 @@ class UnifiedNotice:
     title: str
     url: str
     is_new: bool = False
+    deadline: str = ""              # 마감일 YYYY-MM-DD (알아낸 경우만)
 
 def retry(retries=3, delay=2):
     def decorator(func):
@@ -56,10 +61,91 @@ def retry(retries=3, delay=2):
                     logging.warning(f"[{func.__name__}] {attempt}/{retries} 시도 실패: {e}")
                     if attempt == retries:
                         logging.error(f"[{func.__name__}] 최종 실패.")
-                        return []
+                        raise                       # 빈 목록을 돌려주면 '공고 0건'으로 오인되므로 실패로 알린다
                     time.sleep(delay)
         return wrapper
     return decorator
+
+def write_text_safe(path: str, text: str, encoding: str = "utf-8", newline=None) -> str:
+    """임시 파일에 쓴 뒤 바꿔치기. 대상이 Excel 등에서 열려 있으면 다른 이름으로 저장하고 실제 경로를 돌려준다(못 쓰면 '')"""
+    tmp = f"{path}.tmp{os.getpid()}"
+    try:
+        with open(tmp, "w", encoding=encoding, newline=newline) as f:
+            f.write(text)
+        for i in range(3):
+            try:
+                os.replace(tmp, path)
+                return path
+            except PermissionError:
+                time.sleep(0.5)
+        root, ext = os.path.splitext(path)
+        alt = f"{root}_{datetime.now():%H%M%S}{ext}"
+        os.replace(tmp, alt)
+        logging.warning(f"{os.path.basename(path)} 이(가) 다른 프로그램에서 열려 있어 {os.path.basename(alt)} 로 저장했습니다.")
+        return alt
+    except Exception as e:
+        logging.error(f"{os.path.basename(path)} 저장 실패({type(e).__name__}) - 나머지 작업은 계속합니다.")
+        try: os.remove(tmp)
+        except OSError: pass
+        return ""
+
+
+def write_csv_safe(path: str, rows) -> str:
+    buf = io.StringIO()
+    csv.writer(buf).writerows(rows)
+    return write_text_safe(path, buf.getvalue(), encoding="utf-8-sig", newline="")
+
+
+def read_json(path: str) -> dict:
+    if not path or not os.path.exists(path):
+        return {}
+    try:
+        with open(path, encoding="utf-8") as f:
+            d = json.load(f)
+        return d if isinstance(d, dict) else {}
+    except Exception as e:
+        logging.warning(f"{os.path.basename(path)} 읽기 실패({type(e).__name__}) → 새로 만듭니다.")
+        return {}
+
+
+def redact(text: str) -> str:
+    """로그·상태 파일에 인증키가 남지 않게 가린다"""
+    return re.sub(r"(serviceKey=)[^&\s'\")]+", r"\1***", str(text), flags=re.I)
+
+
+def single_instance(path: str):
+    """같은 폴더에서 두 번 동시에 도는 것을 막는 잠금. 프로세스가 죽으면 운영체제가 자동으로 푼다. 이미 실행 중이면 None"""
+    f = open(path, "a+")
+    try:
+        if os.name == "nt":
+            import msvcrt
+            f.seek(0)
+            msvcrt.locking(f.fileno(), msvcrt.LK_NBLCK, 1)
+        else:
+            import fcntl
+            fcntl.flock(f, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        return f
+    except OSError:
+        f.close()
+        return None
+
+
+def wait_network(max_wait: int = 300) -> bool:
+    """PC가 막 켜져 인터넷이 아직 안 붙은 경우 최대 max_wait초 기다린다"""
+    end = time.time() + max_wait
+    while True:
+        for host in ("smtp.gmail.com", "www.kbstar.com"):
+            try:
+                socket.create_connection((host, 443 if host.startswith("www") else 465), timeout=5).close()
+                return True
+            except OSError:
+                pass
+        if time.time() >= end:
+            logging.warning("인터넷 연결을 확인하지 못했지만 수집을 시도합니다.")
+            return False
+        logging.info("인터넷 연결을 기다리는 중...")
+        time.sleep(15)
+
 
 def _cutoff(days: int) -> datetime:
     return (datetime.now() - timedelta(days=days)).replace(hour=0, minute=0, second=0, microsecond=0)
@@ -414,7 +500,7 @@ import queue
 import threading
 from dataclasses import field
 from typing import Optional, Tuple
-from urllib.parse import urljoin
+from urllib.parse import urljoin, urlparse
 
 UA = ("Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
       "(KHTML, like Gecko) Chrome/125.0.0.0 Safari/537.36")
@@ -807,6 +893,7 @@ TAIL_NOISE_RE = re.compile(r"(\s+연락처\s*[\d\-]+)?(\s+조회수?\s*[\d,]+)?(
 
 LATEST: Dict[str, List[UnifiedNotice]] = {}   # 기관별 '기간 이전의 가장 최근 공고' (최대 2건, 90일 이내)
 LATEST_DAYS, LATEST_MAX = 90, 2
+REUSED: set = set()                          # 지난번에 찾은 주소로 바로 여는 기관
 FOUND_URL: Dict[str, str] = {}                # 첫 화면에서 메뉴를 눌러 찾아낸 실제 입찰 게시판 주소
 
 
@@ -890,7 +977,10 @@ def _new_driver():
         driver = webdriver.Chrome(service=Service(_DRIVER_PATH["path"]), options=options)
     else:
         driver = webdriver.Chrome(options=options)             # 4) Selenium Manager
+    LIVE_DRIVERS.append(driver)
     driver.set_page_load_timeout(45)
+    try: driver.set_script_timeout(15)
+    except Exception: pass
     try:
         real_ua = driver.execute_script("return navigator.userAgent") or UA
         driver.execute_cdp_cmd("Network.setUserAgentOverride",
@@ -910,6 +1000,30 @@ def _new_driver():
 BID_MENUS = ["입찰공고", "입찰정보", "입찰안내", "입찰/제안", "구매공고", "사업공고", "제안공고", "입찰"]
 MENU_HINTS = ["입찰공고", "입찰정보", "입찰안내", "입찰/제안", "구매공고", "사업공고", "제안공고", "입찰", "공고", "공지사항"]
 DEBUG = {"dir": ""}
+RUN = {"deadline": 0.0}            # 전체 실행 마감 시각(0이면 제한 없음)
+SOURCE_BUDGET = 100                # 기관 하나에 쓰는 최대 시간(초). 넘으면 읽은 데까지만 쓴다
+LIVE_DRIVERS: list = []
+
+
+def _time_left() -> float:
+    return RUN["deadline"] - time.time() if RUN["deadline"] else 1e9
+
+
+def _kill_drivers():
+    """응답 없는 Chrome 정리: 이 실행이 띄운 chromedriver와 그 자식만 끝낸다"""
+    for d in list(LIVE_DRIVERS):
+        try:
+            pid = d.service.process.pid
+            if os.name == "nt":
+                import subprocess
+                subprocess.run(["taskkill", "/PID", str(pid), "/T", "/F"], capture_output=True, timeout=15)
+            else:
+                d.service.process.kill()
+        except Exception:
+            pass
+    LIVE_DRIVERS.clear()
+
+
 RECENT: Dict[str, int] = {}      # 기관별 '기간 내 행 수' (필터 전)
 
 
@@ -1058,6 +1172,7 @@ def _goto_next_page(driver, src: Source, page: int) -> bool:
 def collect_selenium(driver, src: Source, days: int) -> Tuple[List[UnifiedNotice], int]:
     """Chrome으로 실제 페이지를 열어 렌더링 완료 후 수집 (기본 엔진)"""
     cutoff = (datetime.now() - timedelta(days=days)).replace(hour=0, minute=0, second=0, microsecond=0)
+    started = time.time()
     try:
         driver.get(src.url)
     except Exception as e:                    # 로드 지연 사이트: 타임아웃이어도 그려진 만큼은 파싱
@@ -1071,6 +1186,12 @@ def collect_selenium(driver, src: Source, days: int) -> Tuple[List[UnifiedNotice
         WebDriverWait(driver, 20).until(lambda d: d.execute_script("return document.readyState") in ("interactive", "complete"))
     except Exception:
         pass
+    if src.name in REUSED:                    # 기억한 주소가 첫 화면 등으로 넘어가면 뉴스를 공고로 오인하므로 쓰지 않는다
+        try:
+            if urlparse(driver.current_url).path.rstrip("/") != urlparse(src.url).path.rstrip("/"):
+                return [], 0
+        except Exception:
+            return [], 0
     all_rows, seen, page, bid_page = [], set(), 1, False
     while page <= src.max_pages:
         pref = None if (src.bid_only or bid_page) else BID_RE
@@ -1092,7 +1213,7 @@ def collect_selenium(driver, src: Source, days: int) -> Tuple[List[UnifiedNotice
                     break
             if not rows:
                 _dump_debug(driver, src)
-        if page == 1 and rows and not src.bid_only and not _has_bid(rows):
+        if page == 1 and rows and not src.bid_only and not _has_bid(rows) and time.time() - started < SOURCE_BUDGET:
             found = _find_bid_board(driver, src, rows)
             if found:
                 rows, bid_page = found, True
@@ -1106,6 +1227,8 @@ def collect_selenium(driver, src: Source, days: int) -> Tuple[List[UnifiedNotice
         if bid_page and src.name not in FOUND_URL:   # 첫 화면 탭 안의 목록은 다음 페이지가 없다
             break
         page += 1
+        if time.time() - started > SOURCE_BUDGET or _time_left() < 0:
+            break
         if not _goto_next_page(driver, src, page):
             break
     notices = _to_notices(src, all_rows, cutoff, bid_page)
@@ -1151,7 +1274,7 @@ def run_selenium_queue(jobs: List[Source], days: int, workers: int, results: dic
                 logging.warning(f"Chrome 기동 재시도: {type(e1).__name__}: {str(e1)[:150]}")
                 time.sleep(3)
                 driver = _new_driver()
-            while True:
+            while _time_left() > 0:
                 try:
                     s = q.get_nowait()
                 except queue.Empty:
@@ -1168,7 +1291,7 @@ def run_selenium_queue(jobs: List[Source], days: int, workers: int, results: dic
                         try: driver.quit()
                         except Exception: pass
                         driver = _new_driver()
-                if raw == 0 and static_fallback:  # 렌더링에서 못 읽으면 requests로 한 번 더
+                if raw == 0 and static_fallback and s.name not in REUSED:  # 렌더링에서 못 읽으면 requests로 한 번 더
                     try:
                         items, raw = collect_static(s, days, insecure)
                         note += " → static 재시도"
@@ -1188,8 +1311,11 @@ def run_selenium_queue(jobs: List[Source], days: int, workers: int, results: dic
             logging.error(f"Selenium 드라이버 기동 실패(→ requests로 대체 수집): {str(e)[:300]}")
         finally:
             if driver:
-                driver.quit()
-            while True:   # 드라이버 기동 실패 시 남은 작업 상태 기록
+                try: driver.quit()
+                except Exception: pass
+                if driver in LIVE_DRIVERS:
+                    LIVE_DRIVERS.remove(driver)
+            while _time_left() > 0:   # 드라이버 기동 실패 시 남은 작업 상태 기록
                 try:
                     s = q.get_nowait()
                 except queue.Empty:
@@ -1205,7 +1331,14 @@ def run_selenium_queue(jobs: List[Source], days: int, workers: int, results: dic
 
     threads = [threading.Thread(target=worker, daemon=True) for _ in range(max(1, min(workers, len(jobs))))]
     for t in threads: t.start()
-    for t in threads: t.join()
+    for t in threads: t.join(None if not RUN["deadline"] else max(0.1, _time_left()))
+    if any(t.is_alive() for t in threads):
+        logging.error("수집 시간 상한을 넘겨 응답 없는 Chrome을 정리하고, 모은 데까지로 리포트를 만듭니다.")
+        _kill_drivers()
+        for t in threads: t.join(5)
+    for s in jobs:
+        if s.name not in status:
+            results[s.name], status[s.name] = [], "실패: 시간 초과로 수집하지 못함"
 
 
 # ==========================================
@@ -1260,7 +1393,15 @@ def collect_g2b(name: str, query: dict, days: int, service_key: str, base: str) 
                           "inqryBgnDt": win_start.strftime("%Y%m%d%H%M"), "inqryEndDt": win_end.strftime("%Y%m%d%H%M")}
                 params.update(query)
                 try:
-                    r = session.get(f"{base.rstrip('/')}/{op}", params=params, timeout=20)
+                    for attempt in range(2):           # 일시 오류는 한 번 더
+                        try:
+                            r = session.get(f"{base.rstrip('/')}/{op}", params=params, timeout=20)
+                            if r.status_code < 500 or attempt:
+                                break
+                        except requests.exceptions.RequestException:
+                            if attempt:
+                                raise
+                        time.sleep(1.5)
                     calls += 1
                     if r.status_code >= 400:
                         raise RuntimeError(f"HTTP {r.status_code} {op}: {r.text[:200].strip()}")
@@ -1270,7 +1411,7 @@ def collect_g2b(name: str, query: dict, days: int, service_key: str, base: str) 
                         raise RuntimeError(f"{header.get('resultCode')} {header.get('resultMsg')}")
                     items, total = _g2b_items(payload)
                 except Exception as e:
-                    errors.append(f"{kind}:{str(e)[:300]}")
+                    errors.append(f"{kind}:{redact(e)[:300]}")
                     break
                 for it in items:
                     no = str(it.get("bidNtceNo") or "")
@@ -1283,7 +1424,8 @@ def collect_g2b(name: str, query: dict, days: int, service_key: str, base: str) 
                     ordv = str(it.get("bidNtceOrd") or "")
                     if key not in found or ordv >= found[key][0]:      # 정정공고는 최신 차수만
                         found[key] = (ordv, UnifiedNotice(bank=name, date_str=date_str, title=f"[{kind}] {title}",
-                                                           url=url, is_new=check_is_new(dt)))
+                                                           url=url, is_new=check_is_new(dt),
+                                                           deadline=(_parse_date(str(it.get("bidClseDt") or ""))[1] or "").replace(".", "-")))
                 if page * 100 >= total or not items:
                     break
                 page += 1
@@ -1520,16 +1662,10 @@ def append_history(path: str, data: Dict[str, List[UnifiedNotice]]) -> int:
 
 
 
-def apply_state(data: Dict[str, List[UnifiedNotice]], path: str):
-    """이전 실행에서 본 공고를 기록해 두고, 처음 보는 공고만 NEW로 표시 (체크포인트 방식)"""
-    import json
-    seen = {}
-    if os.path.exists(path):
-        try:
-            with open(path, encoding="utf-8") as f:
-                seen = json.load(f)
-        except Exception:
-            seen = {}
+def apply_state(data: Dict[str, List[UnifiedNotice]], path: str, commit: bool = True):
+    """이전에 본 공고를 기억해 두고 처음 보는 공고만 NEW로 표시.
+    commit=False면 저장하지 않고 저장 함수를 돌려준다 → 메일이 실패하거나 미리보기만 한 날의 새 공고가 묻히지 않는다"""
+    seen = read_json(path)
     first_run, today = not seen, datetime.now().strftime("%Y-%m-%d")
     before = (datetime.now() - timedelta(days=1)).strftime("%Y-%m-%d")
     for items in data.values():
@@ -1541,8 +1677,129 @@ def apply_state(data: Dict[str, List[UnifiedNotice]], path: str):
                 it.is_new = seen.setdefault(key, today) == today
     limit = (datetime.now() - timedelta(days=180)).strftime("%Y-%m-%d")
     seen = {k: v for k, v in seen.items() if v >= limit}
-    with open(path, "w", encoding="utf-8") as f:
-        json.dump(seen, f, ensure_ascii=False, indent=0)
+
+    def save():
+        write_text_safe(path, json.dumps(seen, ensure_ascii=False, indent=0))
+    if commit:
+        save()
+    return save
+
+
+# ==========================================
+# 1-6. 직전 수집분 보관(접속 실패 대비)과 마감일
+# ==========================================
+def use_cache(cache: dict, names, failed: Dict[str, str], all_data, status, cutoff: datetime) -> Dict[str, str]:
+    """오늘 실패한 기관은 직전에 성공한 공고(기간 안의 것만)로 채운다. 반환: {기관: 그 공고를 모은 날}"""
+    src, today, stale = cache.setdefault("sources", {}), datetime.now().strftime("%Y-%m-%d"), {}
+    for n in names:
+        rec = src.setdefault(n, {})
+        if n not in failed:
+            rec.update(ok=today, fail=0, items=[[i.date_str, i.title, i.url, i.deadline] for i in all_data.get(n, [])])
+            if n in FOUND_URL:
+                rec["url"] = re.sub(r";jsessionid=[^?#]*", "", FOUND_URL[n], flags=re.I)
+            continue
+        if rec.get("day") != today:                 # 같은 날 여러 번 돌려도 연속 실패는 하루로 센다
+            rec["fail"] = int(rec.get("fail", 0)) + 1
+        rec["day"] = today
+        if all_data.get(n):
+            continue
+        old = [UnifiedNotice(n, d, t, u, False, dl) for d, t, u, dl in rec.get("items", [])
+               if (_parse_date(d)[0] or datetime.min) >= cutoff]
+        if old and rec.get("ok"):
+            all_data[n], stale[n] = old, rec["ok"]
+            status[n] += f" → {rec['ok']} 수집분 {len(old)}건 표시"
+    return stale
+
+
+DEADLINE_LABELS = [      # 앞쪽일수록 믿을 만한 표현
+    r"(?:제안서|입찰서|입찰\s*참가\s*신청서|참가\s*신청서?|견적서|서류)\s*(?:등\s*)?(?:제출|접수)?\s*(?:마감|기한|기간|일시)",
+    r"(?:접수|제출|신청|응모|투찰|입찰)\s*(?:마감\s*일시|마감\s*일|마감|기한|기간)|마감\s*일시|마감일",
+    r"공고\s*기간|게시\s*기간",
+]
+_YMD = r"(?:(20\d{2}|'?\d{2})\s*[-./년]\s*)?(\d{1,2})\s*[-./월]\s*(\d{1,2})"
+DEADLINE_DATE_RE = re.compile(r"(?<![\d.\-/:])" + _YMD + r"(?![\d\-/])")
+
+
+def find_deadline(text: str, posted: datetime) -> str:
+    """공고 본문에서 접수·제출 마감일을 찾는다. 이름표 바로 뒤의 날짜만 쓰고, 'A ~ B'면 B. 애매하면 빈 문자열"""
+    text = re.sub(r"\s+", " ", text)
+    for label in DEADLINE_LABELS:
+        for m in re.finditer(label, text):
+            tail = text[m.end():m.end() + 90]
+            found, prev_end, year = None, None, posted.year
+            for d in DEADLINE_DATE_RE.finditer(tail):
+                if prev_end is None:
+                    if d.start() > 25:
+                        break
+                elif not re.fullmatch(r"[^~∼～\-–]{0,28}(?:[~∼～–]|-|부터)[^~∼～\d]{0,8}", tail[prev_end:d.start()]):
+                    break                             # 물결표로 이어진 기간만 끝 날짜로 인정
+                y, mo, da = d.groups()
+                if y:
+                    year = int(y.strip("'")) + (0 if len(y.strip("'")) == 4 else 2000)
+                try:
+                    dt = datetime(year, int(mo), int(da))
+                    if not y and dt < (found or posted) - timedelta(days=1):
+                        dt = datetime(year + 1, int(mo), int(da))   # 12월 공고의 1월 마감
+                except ValueError:
+                    break
+                found, prev_end = dt, d.end()
+            if found and posted.date() <= found.date() <= (posted + timedelta(days=90)).date():
+                return found.strftime("%Y-%m-%d")
+    return ""
+
+
+def fill_deadlines(data, board_urls, cache: dict, insecure: bool = False, limit: int = 80, seconds: int = 60) -> int:
+    """상세 페이지 주소가 있는 공고의 본문을 열어 마감일을 채운다. 읽은 주소는 기억해 다시 열지 않는다"""
+    memo = cache.setdefault("deadlines", {})
+    today = datetime.now().strftime("%Y-%m-%d")
+    todo = []
+    for it in [i for v in data.values() for i in v]:
+        if it.deadline or not it.url.startswith("http") or it.url in board_urls:
+            continue
+        if it.url in memo:
+            it.deadline = memo[it.url][0]
+        else:
+            todo.append(it)
+    todo.sort(key=lambda i: (i.is_new, i.date_str), reverse=True)
+    todo = todo[:limit]
+    end = time.time() + seconds
+
+    def one(it):
+        if time.time() > end:
+            return None
+        with requests.get(it.url, headers={"User-Agent": UA, "Accept-Language": "ko-KR"}, timeout=(5, 8),
+                          verify=not insecure, stream=True) as r:
+            r.raise_for_status()
+            if "html" not in r.headers.get("Content-Type", "html").lower():
+                return ""
+            raw = b""
+            for chunk in r.iter_content(65536):
+                raw += chunk
+                if len(raw) > 2_000_000 or time.time() > end:
+                    break
+        soup = BeautifulSoup(raw, "html.parser")
+        for t in soup(["script", "style", "noscript"]):
+            t.decompose()
+        text = soup.get_text(" ", strip=True)
+        if _title_core(it.title)[:12] not in _title_key(text):       # 다른 화면(로그인·목록)으로 넘어간 경우
+            return ""
+        return find_deadline(text, _parse_date(it.date_str)[0] or datetime.now())
+
+    if todo:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
+            futs = {ex.submit(one, it): it for it in todo}
+            for fut in concurrent.futures.as_completed(futs):
+                it = futs[fut]
+                try:
+                    got = fut.result()
+                except Exception:
+                    continue                          # 다음 실행에서 다시 시도
+                if got is not None:
+                    it.deadline = got
+                    memo[it.url] = [got, today]
+    old = (datetime.now() - timedelta(days=60)).strftime("%Y-%m-%d")
+    cache["deadlines"] = {u: v for u, v in memo.items() if v[1] >= old}
+    return sum(1 for v in data.values() for i in v if i.deadline)
 
 
 # ==========================================
@@ -1697,6 +1954,16 @@ def _heading(text: str, note: str = "") -> str:
             f'border-bottom:2px solid #111827">{text}{n}</h2>')
 
 
+def _deadline_tag(it) -> str:
+    if not it.deadline:
+        return ""
+    left = (datetime.strptime(it.deadline, "%Y-%m-%d").date() - datetime.now().date()).days
+    if left < 0:
+        return ' <span style="font-size:12px;color:#8a8f98;white-space:nowrap">마감됨</span>'
+    when = "오늘 마감" if left == 0 else f"마감 {_md(it.deadline)} (D-{left})"
+    return f' <span style="font-size:12px;color:{"#c0271d;font-weight:bold" if left <= 3 else "#4b5563"};white-space:nowrap">{when}</span>'
+
+
 def _bid_rows(items: List[UnifiedNotice], focus, who: str = "", mark_new: bool = False) -> str:
     out = []
     for it in items:
@@ -1710,6 +1977,8 @@ def _bid_rows(items: List[UnifiedNotice], focus, who: str = "", mark_new: bool =
         tag_html = "".join(f' <span style="font-size:12px;color:{TAG_STYLE.get(x, "#4b5563")};white-space:nowrap">[{x}]</span>' for x in tags)
         if mark_new and it.is_new:
             tag_html += ' <span style="font-size:12px;color:#c0271d">[새 공고]</span>'
+        if "취소" not in tags:
+            tag_html += _deadline_tag(it)
         lead = f'<div style="font-size:12px;color:#6b7280">{_html.escape(who)}</div>' if who else ""
         out.append(f'<tr valign="top"><td width="44" style="padding:6px 8px 6px 0;font-size:13px;color:#6b7280">{_md(it.date_str)}</td>'
                    f'<td style="padding:6px 0">{lead}'
@@ -1814,7 +2083,7 @@ def trim_news(news: Dict[str, List[NewsItem]], budget: int) -> Dict[str, List[Ne
 
 def build_easy_report(view: Dict[str, List[UnifiedNotice]], days: int, group_of: Dict[str, str], failed: Dict[str, str],
                       url_of: Dict[str, str], focus, news=None, news_status=None, news_days: int = 0,
-                      news_group: Dict[str, str] = None, news_cap: int = 5, major=None, latest=None) -> str:
+                      news_group: Dict[str, str] = None, news_cap: int = 5, major=None, latest=None, stale=None, streak=None) -> str:
     now = datetime.now()
     major = set(major or MAJOR_DEFAULT.split(","))
     is_major = lambda b: group_of.get(b, "기타") in major
@@ -1846,6 +2115,12 @@ def build_easy_report(view: Dict[str, List[UnifiedNotice]], days: int, group_of:
                  + ", ".join(f'<span style="white-space:nowrap">{_html.escape(g)} <b>{n}</b></span>' for g, n in counts.items()) + '</p>')
     if n_focus:
         h.append('<p style="font-size:13px;color:#6b7280;margin:6px 0 0">굵은 제목은 인프라·보안 관련 공고입니다.</p>')
+    if any(it.deadline for it in every):
+        h.append('<p style="font-size:13px;color:#6b7280;margin:6px 0 0">마감일은 공고 본문에서 자동으로 읽은 값입니다. 참여 전에 원문을 확인하세요.</p>')
+    stale, streak = stale or {}, streak or {}
+    if stale:
+        h.append('<p style="font-size:13px;line-height:1.6;color:#92400e;margin:6px 0 0">오늘 접속하지 못해 이전에 모은 공고를 보여 주는 곳: '
+                 + _html.escape(", ".join(f"{b} ({_md(d)} 수집)" for b, d in stale.items())) + '</p>')
 
     h.append(_heading("주요 금융그룹 새 공고", f"{main_new}건"))
     h.append(_bid_block(main_view, group_of, focus, lambda it: it.is_new)
@@ -1866,7 +2141,8 @@ def build_easy_report(view: Dict[str, List[UnifiedNotice]], days: int, group_of:
     empty = [b for b, v in view.items() if not v and b not in failed and not latest.get(b)]
     if failed:
         links = ", ".join((f'<a href="{_html.escape(url_of[b], quote=True)}" target="_blank" style="color:#1d4ed8">{_html.escape(b)}</a>'
-                           if url_of.get(b) else _html.escape(b)) for b in view if b in failed and not view[b] and not b.endswith("(나라장터)"))
+                           if url_of.get(b) else _html.escape(b)) + (f" ({streak[b]}일째)" if streak.get(b, 0) > 1 else "")
+                          for b in view if b in failed and not view[b] and not b.endswith("(나라장터)"))
         g2b_bad = [b for b in view if b in failed and not view[b] and b.endswith("(나라장터)")]
         if links or g2b_bad:
             h.append(_heading("직접 확인할 곳"))
@@ -1904,9 +2180,26 @@ def send_gmail(html_content: str, sender_email: str, app_password: str, receiver
 
         msg.attach(MIMEText(html_content, "html", "utf-8"))
 
-        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as server:
-            server.login(sender_email, app_password)
-            server.sendmail(sender_email, receivers, msg.as_string())
+        for attempt in range(1, 4):                 # 접속 단계의 일시 오류만 재시도(전송이 시작된 뒤에는 중복 발송 위험)
+            step = "connect"
+            try:
+                with smtplib.SMTP_SSL("smtp.gmail.com", 465, timeout=60) as server:
+                    server.login(sender_email, app_password)
+                    step = "sending"
+                    refused = server.sendmail(sender_email, receivers, msg.as_string())
+                    step = "sent"
+                    if refused:
+                        logging.warning(f"일부 주소가 거부됨: {', '.join(refused)}")
+                break
+            except smtplib.SMTPAuthenticationError:
+                raise
+            except (OSError, smtplib.SMTPException) as e:
+                if step == "sent":                  # 전송은 끝났고 접속을 닫다가 난 오류
+                    break
+                if step == "sending" or attempt == 3:
+                    raise
+                logging.warning(f"메일 서버 접속 실패({type(e).__name__}), {attempt * 20}초 뒤 다시 시도")
+                time.sleep(attempt * 20)
 
         logging.info(f"이메일 발송 성공: To {to_addr} / BCC {len([r for r in receivers if r != to_addr])}명")
         return True
@@ -1927,7 +2220,6 @@ KEYRING_SERVICE = "fsiradar"
 
 def load_config() -> dict:
     """스크립트 폴더의 fsi_config.json (setup_windows.bat 이 생성). 비밀번호는 여기에 저장하지 않음"""
-    import json
     try:
         with open(CONFIG_PATH, encoding="utf-8-sig") as f:
             return json.load(f)
@@ -1984,7 +2276,7 @@ def closed_reason(day, extra=()) -> str:
     return ""
 
 
-def main():
+def run():
     for stream in (sys.stdout, sys.stderr):        # Windows 콘솔/작업 스케줄러 로그에서 한글 깨짐 방지
         try:
             stream.reconfigure(encoding="utf-8", errors="replace")
@@ -2039,6 +2331,10 @@ def main():
     parser.add_argument("--focus-keywords", type=str, default=cfg.get("focus_keywords", FOCUS_DEFAULT),
                         help="굵게 표시할 관심 키워드(콤마 구분). 기본은 인프라·보안")
 
+    parser.add_argument("--max-minutes", type=int, default=int(cfg.get("max_minutes", 25)),
+                        help="홈페이지 수집 시간 상한(분). 넘으면 모은 데까지로 리포트를 만든다. 0이면 제한 없음")
+    parser.add_argument("--no-deadline", action="store_true", help="공고 본문에서 마감일 찾기 생략")
+    parser.add_argument("--force", action="store_true", help="오늘 이미 메일을 보냈어도 다시 보냄")
     parser.add_argument("--weekdays-only", action="store_true",
                         help="토·일·공휴일이면 수집도 발송도 하지 않고 바로 종료 (예약 실행용)")
 
@@ -2046,8 +2342,19 @@ def main():
     if args.weekdays_only:
         why = closed_reason(datetime.now(), cfg.get("holidays") or [])
         if why:
-            logging.info(f"오늘은 {why}이라 수집과 메일 발송을 건너뜁니다.")
+            logging.info(f"휴일({why})이라 수집과 메일 발송을 건너뜁니다.")
             return
+    lock = single_instance(os.path.join(BASE_DIR, "fsi.lock"))
+    if lock is None:
+        logging.error("이미 다른 창에서 수집이 돌고 있어 끝냅니다.")
+        sys.exit(4)
+    cache_path = os.path.join(os.path.dirname(os.path.abspath(args.state)), "fsi_cache.json") if args.state else ""
+    cache = read_json(cache_path)
+    if args.weekdays_only:
+        if args.send_email and not args.force and cache.get("mailed") == datetime.now().strftime("%Y-%m-%d"):
+            logging.info("오늘은 이미 메일을 보냈습니다. 다시 보내려면 --force 를 붙이세요.")
+            return
+        wait_network()
     if cfg.get("hide_empty"):
         args.hide_empty = True
     if cfg.get("news") is False:
@@ -2071,6 +2378,7 @@ def main():
 
     logging.info(f"수집 시작 (최근 {args.days}일 기준)")
     start_time = time.time()
+    RUN["deadline"] = start_time + args.max_minutes * 60 if args.max_minutes > 0 else 0.0
 
     all_data: Dict[str, List[UnifiedNotice]] = {}
     status: Dict[str, str] = {}
@@ -2078,7 +2386,18 @@ def main():
     sources = [s for s in SOURCES if wanted(s.group, s.name) or (s.fallback_for and wanted(s.group, s.fallback_for))]
     primary = [s for s in sources if not s.fallback_for]
     fallbacks = [s for s in sources if s.fallback_for]
+    # 지난번에 메뉴를 눌러 찾아낸 입찰 게시판은 바로 연다 (안 열리면 아래에서 원래 주소로 다시 시도)
+    original = {s.name: s for s in primary}
+    known = {n: v["url"] for n, v in (cache.get("sources") or {}).items() if v.get("url")}
+    primary = [replace(s, url=known[s.name], bid_only=True) if s.name in known else s for s in primary]
+    REUSED.clear(); REUSED.update(s.name for s in primary if s.name in known)
     selenium_jobs: List[Source] = []
+    if DEBUG["dir"] and os.path.isdir(DEBUG["dir"]):     # 지난 실행의 진단 화면이 섞이지 않게 이번 대상 것만 지운다
+        for s_ in primary:
+            base = os.path.join(DEBUG["dir"], re.sub(r"[^0-9A-Za-z가-힣]+", "_", s_.name))
+            for ext in (".html", ".png"):
+                try: os.remove(base + ext)
+                except OSError: pass
 
     def run_source(src: Source):
         items, raw = collect_static(src, args.days, args.insecure)
@@ -2131,8 +2450,10 @@ def main():
 
     # 일시적 오류(접속 끊김·타임아웃)로 실패한 기관은 마지막에 한 번 더 시도
     if not args.no_retry:
-        retry_jobs = [s for s in primary if status.get(s.name, "").startswith("실패")]
-        if retry_jobs:
+        retry_jobs = [original[s.name] for s in primary if status.get(s.name, "").startswith("실패")
+                      or (s.name in known and "찾지 못함" in status.get(s.name, ""))]
+        if retry_jobs and _time_left() > 60:
+            REUSED.clear()
             logging.info(f"실패 {len(retry_jobs)}곳 재시도: {', '.join(s.name for s in retry_jobs)}")
             before = {s.name: status.get(s.name, "") for s in retry_jobs}
             if args.engine == "static":
@@ -2213,12 +2534,32 @@ def main():
             ordered_names.append(n); colors[n] = "#555"
 
     failed = {n: st for n, st in status.items() if st.startswith("실패") or "찾지 못함" in st}
+    if args.engine != "static":
+        for n in known:                             # 기억해 둔 주소로 성공한 곳
+            if n in original and n not in failed:
+                FOUND_URL.setdefault(n, known[n])
+    stale = use_cache(cache, ordered_names, failed, all_data, status, _cutoff(args.days))
+    streak = {n: cache["sources"].get(n, {}).get("fail", 0) for n in failed}
+    if stale:
+        logging.warning(f"오늘 실패해 이전 수집분으로 채운 곳: {', '.join(stale)}")
     ordered_data = {n: all_data.get(n, []) for n in ordered_names}
     kws = [k.strip().lower() for k in args.keywords.split(",") if k.strip()]
     if kws:
         ordered_data = {n: [it for it in v if any(k in it.title.lower() for k in kws)] for n, v in ordered_data.items()}
-    if args.state:
-        apply_state(ordered_data, args.state)
+    save_state = None
+    if args.state:                                  # 메일을 쓰는 PC에서는 메일이 나간 뒤에만 '본 공고'로 확정한다
+        save_state = apply_state(ordered_data, args.state, commit=not (args.send_email or (args.sender and args.receiver)))
+    if not args.no_deadline:
+        try:
+            boards = {s_.url for s_ in SOURCES} | set(FOUND_URL.values())
+            logging.info(f"마감일 확인: {fill_deadlines(ordered_data, boards, cache, args.insecure)}건에서 찾음")
+        except Exception as e:
+            logging.warning(f"마감일 확인 생략: {type(e).__name__}")
+    for n, v in ordered_data.items():               # 이전 수집분에도 마감일이 남도록
+        if n in cache["sources"] and n not in failed and not kws:
+            cache["sources"][n]["items"] = [[i.date_str, i.title, i.url, i.deadline] for i in v]
+    if cache_path:
+        write_text_safe(cache_path, json.dumps(cache, ensure_ascii=False))
     if args.hide_empty:
         ordered_data = {n: v for n, v in ordered_data.items() if v or n in failed}
 
@@ -2239,13 +2580,8 @@ def main():
             logging.info(f"뉴스 수집 완료: {n_total}건 (실패 {n_fail}곳)")
             if args.style == "classic" and (n_total or n_fail):
                 html_content += build_news_html(news_data, news_days, news_colors, news_status)
-            with open(args.news_csv, "w", newline="", encoding="utf-8-sig") as f:
-                writer = csv.writer(f)
-                writer.writerow(["금융사", "일자", "제목", "언론사", "URL"])
-                for items in news_data.values():
-                    for n in items:
-                        writer.writerow([n.company, n.date_str, n.title, n.press, n.url])
-            logging.info(f"뉴스 CSV 저장 완료: {args.news_csv}")
+            write_csv_safe(args.news_csv, [["금융사", "일자", "제목", "언론사", "URL"]] + [
+                [n.company, n.date_str, n.title, n.press, n.url] for items in news_data.values() for n in items])
 
     total_count = sum(len(v) for v in ordered_data.values())
     mail_html = html_content
@@ -2266,7 +2602,7 @@ def main():
             return build_easy_report(view, args.days, group_of, failed, page_of, focus_regex(args.focus_keywords),
                                      None if args.no_news else news, news_status, args.news_days or args.days,
                                      {t[1]: t[0] for t in NEWS_TARGETS}, max(1, args.news_max),
-                                     [x.strip() for x in args.major_groups.split(",") if x.strip()], latest)
+                                     [x.strip() for x in args.major_groups.split(",") if x.strip()], latest, stale, streak)
         html_content = mail_html = render(news_data)
         if news_data and len(html_content.encode("utf-8")) > MAIL_LIMIT:
             room = MAIL_LIMIT - len(render({}).encode("utf-8"))
@@ -2285,17 +2621,10 @@ def main():
     else:
         html_content = mail_html = _doc(html_content)
 
-    with open(args.html, "w", encoding="utf-8") as f:
-        f.write(html_content)
-    logging.info(f"HTML 저장 완료: {args.html}")
-
-    with open(args.csv, "w", newline="", encoding="utf-8-sig") as f:
-        writer = csv.writer(f)
-        writer.writerow(["기관명", "등록일", "NEW여부", "공고명", "URL"])
-        for items in ordered_data.values():
-            for item in items:
-                writer.writerow([item.bank, item.date_str, "NEW" if item.is_new else "", item.title, item.url])
-    logging.info(f"CSV 저장 완료: {args.csv}")
+    logging.info(f"HTML 저장: {write_text_safe(args.html, html_content) or '실패'}")
+    saved = write_csv_safe(args.csv, [["기관명", "등록일", "NEW여부", "공고명", "URL", "마감일"]] + [
+        [i.bank, i.date_str, "NEW" if i.is_new else "", i.title, i.url, i.deadline] for v in ordered_data.values() for i in v])
+    logging.info(f"CSV 저장: {saved or '실패'}")
 
     if args.history:
         try:
@@ -2306,17 +2635,15 @@ def main():
 
     if args.status:
         url_of = {s.name: s.url for s in SOURCES}
-        with open(args.status, "w", newline="", encoding="utf-8-sig") as f:
-            writer = csv.writer(f)
-            writer.writerow(["기관명", "수집상태", "목록URL", "판정", "기간 이전 최근 공고"])
-            for n in ordered_names:
-                last = LATEST.get(n) or []
-                verdict = ("실패" if n in failed else "공고 있음" if all_data.get(n) else
-                           "정상 (기간 내 공고 없음)" if last else "게시판은 열렸지만 입찰 글 없음")
-                writer.writerow([n, status.get(n, "미실행"), FOUND_URL.get(n) or url_of.get(n, ""), verdict,
-                                 f"{last[0].date_str} {last[0].title}" if last else ""])
-            for n, st in news_status.items():
-                writer.writerow([f"[뉴스] {n}", st, NEWS_RSS, "", ""])
+        out = [["기관명", "수집상태", "목록URL", "판정", "기간 이전 최근 공고", "연속 실패(일)", "마지막 성공일"]]
+        for n in ordered_names:
+            last, rec = LATEST.get(n) or [], cache["sources"].get(n, {})
+            verdict = ("실패 (이전 수집분 표시)" if n in stale else "실패" if n in failed else "공고 있음" if all_data.get(n) else
+                       "정상 (기간 내 공고 없음)" if last else "게시판은 열렸지만 입찰 글 없음")
+            out.append([n, redact(status.get(n, "미실행")), FOUND_URL.get(n) or url_of.get(n, ""), verdict,
+                        f"{last[0].date_str} {last[0].title}" if last else "", rec.get("fail") or "", rec.get("ok", "")])
+        out += [[f"[뉴스] {n}", st, NEWS_RSS, "", "", "", ""] for n, st in news_status.items()]
+        write_csv_safe(args.status, out)
         logging.info(f"상태 진단 저장 완료: {args.status} (실패/미검출 {len(failed)}곳)")
 
     elapsed = round(time.time() - start_time, 2)
@@ -2329,8 +2656,35 @@ def main():
         else:
             today_str = datetime.now().strftime("%Y-%m-%d")
             subject = f"[금융권 입찰공고] {today_str} 수집 리포트 (총 {total_count}건)"
+            homepage = [n for n in ordered_names if not n.endswith("(나라장터)")]
+            bad = sum(1 for n in homepage if n in failed)
+            if homepage and bad * 2 > len(homepage):       # 절반 넘게 실패 = 인터넷·Chrome 문제일 가능성
+                subject = f"[수집 이상: {bad}/{len(homepage)}곳 실패] " + subject
             if not send_gmail(mail_html, args.sender, args.password, args.receiver, subject, args.to):
                 sys.exit(3)
+            if save_state:
+                save_state()
+            cache["mailed"] = today_str
+            if cache_path:
+                write_text_safe(cache_path, json.dumps(cache, ensure_ascii=False))
+
+
+def main():
+    """예상 못 한 오류로 멈추면 로그에 남기고, 메일 발송 실행이었다면 보내는 사람 본인에게만 알린다"""
+    try:
+        return run()
+    except Exception as e:
+        logging.error("실행 중 오류로 중단:\n" + redact(traceback.format_exc()))
+        if "--send-email" in sys.argv:
+            cfg = load_config()
+            sender = cfg.get("sender")
+            pw = os.environ.get("FSI_SMTP_PASSWORD") or (secret_from_keyring(sender) if sender else "")
+            if sender and pw:
+                body = _doc(f'<p style="font-size:15px;line-height:1.6;padding:16px">입찰공고 수집이 오류로 멈췄습니다.<br>'
+                            f'{_html.escape(redact(f"{type(e).__name__}: {e}"))[:500]}<br>자세한 내용은 logs 폴더의 오늘 파일에 있습니다.</p>')
+                send_gmail(body, sender, pw, "", f"[금융권 입찰공고] {datetime.now():%Y-%m-%d} 수집 중단", sender)
+        sys.exit(1)
+
 
 if __name__ == "__main__":
     main()
